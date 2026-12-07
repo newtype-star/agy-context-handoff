@@ -1,15 +1,20 @@
 #!/usr/bin/env python3
-"""Fail-open 2-event lifecycle hook entry for agy-context-handoff (C-Lite).
+"""Fail-open 3-event lifecycle hook entry for agy-context-handoff (C-Lite V2.2).
 
-Handles only PreInvocation and PostInvocation:
+Handles ONLY PreInvocation, PostInvocation, and Stop (zero PreToolUse/PostToolUse/SessionStart):
 - PostInvocation: immediately terminates the old loop once handed_off.lock is committed
   and renders a clickable conversation:// jump card (plus Orchestrator Plan-mode note if any)
   via metadata.user_markdown (never errorMessage).
 - PreInvocation: intercepts background wakes on handed-off sessions (without errorMessage),
   unblocks explicit user revisits (marking lineage DB 'revisited' and recording state so
   transient Windows unlink failures never re-kill live sessions), short-circuits exempted
-  or small (<200KB) sessions, and injects bounded discrete reminders at 350k / 420k (512k default window, customizable via thresholds.json or AGY_CTX_*) with
-  separated blocking alerts (Swarm / in_plan_mode) vs formal rollover instructions.
+  or small (<200KB) sessions, and injects bounded discrete reminders at 350k / 420k (512k default
+  window, customizable via thresholds.json or AGY_CTX_*) with separated blocking alerts
+  (Swarm / in_plan_mode) vs formal rollover instructions plus Answer-First notices when an
+  unanswered user turn is pending.
+- Stop: bounded loop-safe anti-stall guard for active autonomous Task Ledger sessions (surviving
+  Antigravity's continuationActive=false quirk with strict durable counters, zero DB auto-creation,
+  zero disk writes on non-ledger sessions, and full safety vetoes).
 
 Pure Python 3 standard library. Strict top-level fail-open: never writes stderr, always exits 0.
 """
@@ -29,6 +34,12 @@ PLUGIN_ROOT = pathlib.Path(__file__).resolve().parent.parent
 SCRIPTS_DIR = PLUGIN_ROOT / "scripts"
 NEW_CTX_SCRIPT = SCRIPTS_DIR / "agy_new_context.py"
 SEARCH_LINEAGE_SCRIPT = SCRIPTS_DIR / "search_lineage.py"
+TASK_LEDGER_SCRIPT = SCRIPTS_DIR / "task_ledger.py"
+
+MAX_STOP_CONTINUES_NO_PROGRESS = 2
+MAX_STOP_EXECUTION_NUM_HARD = 4
+MAX_STOP_CONTINUES_PER_GEN = 8
+_STOP_REASON_MAX_CHARS = 450
 
 if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
@@ -75,19 +86,37 @@ def _read_json_safe(path: pathlib.Path) -> dict[str, Any]:
         return {}
 
 
-def _update_ctx_state(ctx_state_path: pathlib.Path, updates: dict[str, Any]) -> dict[str, Any]:
-    """Concurrency-safe atomic merge-write for scratch/ctx_state.json."""
-    if _common is None:
-        return dict(updates)
-    try:
-        def _mutator(state: dict[str, Any]) -> dict[str, Any]:
-            for k, v in updates.items():
-                if k in ("tier1_crossed_at", "tier2_crossed_at") and k in state and state[k] is not None:
-                    continue
-                state[k] = v
-            state["updated_at"] = _common.now_iso()
-            return dict(state)
+def _update_ctx_state(
+    ctx_state_path: pathlib.Path,
+    updates: dict[str, Any],
+    *,
+    strict: bool = False,
+) -> dict[str, Any]:
+    """Concurrency-safe atomic merge-write for scratch/ctx_state.json.
 
+    When strict=True (mandatory for Stop hook anti-stall counter persistence), any filesystem
+    or lock exception propagates without suppression so Gate 6 aborts to fail-open '{}'.
+    """
+    if _common is None:
+        if strict:
+            raise RuntimeError("_common_unavailable")
+        return dict(updates)
+
+    def _mutator(state: dict[str, Any]) -> dict[str, Any]:
+        for k, v in updates.items():
+            if k in ("tier1_crossed_at", "tier2_crossed_at") and k in state and state[k] is not None:
+                continue
+            state[k] = v
+        state["updated_at"] = _common.now_iso()
+        return dict(state)
+
+    if strict:
+        if ctx_state_path.exists() and not ctx_state_path.is_file():
+            raise OSError(f"ctx_state_path is not a regular file: {ctx_state_path}")
+        res = _common.mutate_state_atomic(ctx_state_path, _mutator, lock_timeout=2.0)
+        return res if isinstance(res, dict) else dict(updates)
+
+    try:
         res = _common.mutate_state_atomic(ctx_state_path, _mutator, lock_timeout=2.0)
         return res if isinstance(res, dict) else dict(updates)
     except Exception:
@@ -181,6 +210,66 @@ def _find_latest_user_step(transcript_path: pathlib.Path | None) -> int:
     except OSError:
         return -1
     return -1
+
+
+def _scan_latest_user_and_handoff_steps(
+    transcript_path: pathlib.Path | None,
+) -> tuple[int, int]:
+    """Progressively scan tail windows (64KB->256KB->1MB->4MB->full) for latest human & handoff steps.
+
+    Returns (latest_human_step, last_handoff_step) using _common.is_genuine_human_user_input
+    and _common._is_handoff_trigger_entry, eliminating 64KB tail-window flapping (-1 <-> N).
+    """
+    if transcript_path is None or _common is None or not transcript_path.is_file():
+        return -1, -1
+
+    latest_human_step = -1
+    last_handoff_step = -1
+    try:
+        with transcript_path.open("rb") as f:
+            file_size = os.fstat(f.fileno()).st_size
+            if file_size <= 0:
+                return -1, -1
+
+            windows = [65536, 262144, 1048576, 4194304, file_size]
+            seen_windows: set[int] = set()
+            for win in windows:
+                eff_win = file_size if win >= file_size else win
+                if eff_win in seen_windows:
+                    continue
+                seen_windows.add(eff_win)
+                read_from_start = eff_win >= file_size
+                start_pos = 0 if read_from_start else (file_size - eff_win)
+                f.seek(start_pos)
+                buf = f.read()
+
+                raw_lines = buf.split(b"\n")
+                if not read_from_start and len(raw_lines) > 1:
+                    raw_lines = raw_lines[1:]
+
+                for bline in reversed(raw_lines):
+                    s = bline.strip()
+                    if not s or not s.endswith(b"}"):
+                        continue
+                    if b'"USER_INPUT"' not in s and b'"SYSTEM_MESSAGE"' not in s:
+                        continue
+                    try:
+                        obj = json.loads(s.decode("utf-8"))
+                    except (UnicodeDecodeError, json.JSONDecodeError):
+                        continue
+                    if not isinstance(obj, dict):
+                        continue
+                    step_val = _safe_int(obj.get("step_index"), default=-1)
+                    if step_val > latest_human_step and _common.is_genuine_human_user_input(obj):
+                        latest_human_step = step_val
+                    if step_val > last_handoff_step and _common._is_handoff_trigger_entry(obj):
+                        last_handoff_step = step_val
+
+                if latest_human_step >= 0 or read_from_start:
+                    return latest_human_step, last_handoff_step
+    except OSError:
+        return latest_human_step, last_handoff_step
+    return latest_human_step, last_handoff_step
 
 
 def _resolve_artifact_dir(
@@ -709,6 +798,403 @@ def _build_formal_reminder_message(
     )
 
 
+def _build_answer_first_clause(
+    pending_turn: dict[str, Any] | None,
+    *,
+    lang: str = "en",
+) -> str | None:
+    if not isinstance(pending_turn, dict) or not pending_turn.get("pending"):
+        return None
+    step = pending_turn.get("step_index")
+    step_str = str(step) if step is not None else "?"
+    intent = str(pending_turn.get("intent_kind") or "directive")
+    if lang == "zh-CN":
+        return (
+            f"【优先回应 / 问题保留提醒（step {step_str}，{intent}）】检测到用户最新消息尚未得到完整回复。"
+            "若换窗前可快速回应，请先直接回复用户；若因 T2 必须立即换窗，请将该条未回复原话完整记入交接文档第 5 节，"
+            "确保续篇最先响应后再继续先前任务。"
+        )
+    return (
+        f"[Answer-First / Question-Preservation Notice (step {step_str}, {intent})] "
+        "An unanswered user message was detected. If it can be answered quickly before rolling over, "
+        "address the user directly first; if rolling over immediately at T2, preserve the user's exact "
+        "unanswered question/request verbatim in Section 5 of the handoff doc so the continuation session "
+        "addresses it FIRST before resuming prior tasks."
+    )
+
+
+def _detect_pre_invocation_answer_first(
+    payload: dict[str, Any],
+    tail_entries: list[dict[str, Any]],
+    *,
+    lang: str,
+) -> str | None:
+    if _common is None:
+        return None
+    inv_num = (
+        _safe_int(payload.get("invocationNum"), default=-1)
+        if payload.get("invocationNum") is not None
+        else None
+    )
+    init_steps = (
+        _safe_int(payload.get("initialNumSteps"), default=-1)
+        if payload.get("initialNumSteps") is not None
+        else None
+    )
+    try:
+        pending_turn = _common.detect_pending_user_turn(
+            tail_entries,
+            last_user_input=payload.get("lastUserInput"),
+            invocation_num=inv_num,
+            initial_num_steps=init_steps,
+            max_chars=400,
+            lang=lang,
+        )
+    except Exception:
+        return None
+    return _build_answer_first_clause(pending_turn, lang=lang)
+
+
+def _build_stop_continue_reason(
+    *,
+    attempt_k: int,
+    max_k: int,
+    ledger_rev: int,
+    unfinished_count: int,
+    item_id: str,
+    item_title: str,
+    lang: str = "en",
+) -> str:
+    """Build concise bilingual Stop continuation prompt strictly <= 450 chars."""
+    is_zh = lang == "zh-CN"
+    safe_id = item_id or "next"
+    clean_title = " ".join((item_title or "").split())
+
+    def _render(cli_ref: str, title_val: str) -> str:
+        if is_zh:
+            return (
+                f"[防停顿续推 · 第 {attempt_k}/{max_k} 次] 自治任务台账（rev {ledger_rev}）尚有 {unfinished_count} 项未完成"
+                f"（下一项：{safe_id}「{title_val}」）。请立即从断点继续执行，切勿中途停顿。"
+                f'完成步骤后运行 `python -X utf8 "{cli_ref}" update --set-status {safe_id}=done` 更新台账；'
+                "若确需等待用户决策，请先切换 `--mode awaiting_user` 或 `--mode paused` 再停轮。"
+            )
+        return (
+            f"[Anti-Stall Guard · Continue {attempt_k}/{max_k}] Active autonomous Task Ledger (rev {ledger_rev}) "
+            f'still has {unfinished_count} unfinished item(s) (next: {safe_id} "{title_val}"). '
+            f'Resume execution immediately without stopping. Update completed items via `python -X utf8 "{cli_ref}" update --set-status {safe_id}=done`; '
+            "if genuinely blocked waiting on the user, switch mode first via `--mode awaiting_user` or `--mode paused`."
+        )
+
+    for cli_candidate in (str(TASK_LEDGER_SCRIPT), TASK_LEDGER_SCRIPT.name):
+        base_len = len(_render(cli_candidate, ""))
+        title_budget = _STOP_REASON_MAX_CHARS - base_len
+        if title_budget >= 16:
+            if len(clean_title) > title_budget:
+                trimmed = clean_title[: max(0, title_budget - 3)].rstrip() + "..."
+            else:
+                trimmed = clean_title
+            out = _render(cli_candidate, trimmed)
+            if len(out) <= _STOP_REASON_MAX_CHARS:
+                return out
+
+    fallback = _render(TASK_LEDGER_SCRIPT.name, clean_title[:24])
+    if len(fallback) > _STOP_REASON_MAX_CHARS:
+        return fallback[: _STOP_REASON_MAX_CHARS - 3].rstrip() + "..."
+    return fallback
+
+
+def _handle_stop(
+    payload: dict[str, Any],
+    cid: str,
+    artifact_dir: pathlib.Path | None,
+    transcript_path: pathlib.Path | None,
+) -> dict[str, Any]:
+    """Bounded loop-safe anti-stall guard for active autonomous Task Ledger sessions (7-gate chain)."""
+    # Gate 1: Fast Termination Filter & Zero-DB-Creation Check
+    term_reason = str(payload.get("terminationReason") or "").strip()
+    fully_idle = payload.get("fullyIdle") is True
+    if term_reason not in ("NO_TOOL_CALL", "USER_CANCELED") and fully_idle:
+        return {}
+    if artifact_dir is None or not cid:
+        return {}
+
+    scratch_dir = artifact_dir / "scratch"
+    if (scratch_dir / "monitor_role.flag").exists():
+        return {}
+    root_cid = str(payload.get("rootConversationId") or "").strip()
+    if root_cid and root_cid != cid:
+        return {}
+    if (scratch_dir / "handed_off.lock").is_file():
+        return {}
+
+    if _common is None or lineage_db is None:
+        return {}
+    try:
+        db_path = lineage_db.get_default_db_path()
+    except Exception:
+        return {}
+    if not db_path.is_file():
+        return {}
+
+    # Gate 2: Identity, Lock & Leaf Guard (strictly zero ctx_state.json writes here)
+    ctx_state_path = scratch_dir / "ctx_state.json"
+    ctx_state = _read_json_safe(ctx_state_path)
+    if ctx_state.get("exempt") is True:
+        return {}
+    if "exempt" not in ctx_state or ctx_state.get("exempt") is None:
+        if not (root_cid and root_cid == cid):
+            if _detect_exempt_via_messages(artifact_dir, cid) is not None:
+                return {}
+            if transcript_path is not None and transcript_path.is_file():
+                is_exempt, _ = _classify_session_head(transcript_path)
+                if is_exempt is True:
+                    return {}
+
+    if ctx_state.get("revisited_at_step") is not None:
+        return {}
+
+    try:
+        lock = lineage_db.inspect_lock(cid, db_path=db_path)
+    except Exception:
+        return {}
+    if isinstance(lock, dict):
+        l_state = str(lock.get("state") or "").strip().lower()
+        if (l_state == "preparing" and bool(lock.get("lease_active"))) or l_state in (
+            "created",
+            "committed",
+            "revisited",
+        ):
+            return {}
+
+    try:
+        leaf = lineage_db.resolve_leaf_descendant(cid, db_path=db_path)
+    except Exception:
+        return {}
+    if isinstance(leaf, dict):
+        leaf_cid = str(leaf.get("cid") or "").strip()
+        if leaf_cid and leaf_cid != cid:
+            return {}
+
+    # Gate 3: Active Autonomous Task Ledger Gate (zero writes when absent/non-autonomous)
+    try:
+        root_lineage_id = lineage_db.resolve_root_lineage_id(cid, db_path=db_path)
+        ledger = (
+            lineage_db.get_task_ledger(root_lineage_id, db_path=db_path)
+            if root_lineage_id
+            else None
+        )
+    except Exception:
+        return {}
+    if not isinstance(ledger, dict):
+        return {}
+    if str(ledger.get("execution_mode") or "").strip().lower() != "autonomous":
+        return {}
+    summary = ledger.get("summary") if isinstance(ledger.get("summary"), dict) else {}
+    actionable_count = _safe_int(summary.get("actionable_count"), default=0)
+    if actionable_count <= 0:
+        return {}
+
+    # Read tail once for Gate 4 telemetry and Gate 5 transcript safety
+    tail_entries = (
+        _common.read_tail_entries_fast(transcript_path, min_entries=30)
+        if transcript_path is not None and transcript_path.is_file()
+        else []
+    )
+    latest_tail_step = (
+        _safe_int(tail_entries[-1].get("step_index"), default=len(tail_entries) - 1)
+        if tail_entries and isinstance(tail_entries[-1], dict)
+        else -1
+    )
+
+    # Gate 4: USER_CANCELED & fullyIdle != True Veto + Outer Telemetry (P0-1(b))
+    # Reached ONLY when an active autonomous Task Ledger exists.
+    if term_reason == "USER_CANCELED" or not fully_idle:
+        with contextlib.suppress(Exception):
+            _update_ctx_state(
+                ctx_state_path,
+                {
+                    "last_stop_reason": term_reason,
+                    "last_stop_fully_idle": fully_idle,
+                    "last_stop_step": latest_tail_step,
+                    "last_stop_ts": time.time(),
+                },
+                strict=False,
+            )
+        return {}
+
+    raw_err = payload.get("error")
+    has_payload_error = bool(raw_err) if isinstance(raw_err, dict) else bool(str(raw_err or "").strip())
+    if term_reason != "NO_TOOL_CALL" or has_payload_error:
+        return {}
+
+    # Gate 5: Transcript, Handoff & Runtime Safety (P0-2)
+    if not tail_entries:
+        return {}
+
+    stats = _common._compute_stats_from_entries(tail_entries, exists=True)
+    if (
+        stats.get("has_terminal_error")
+        or stats.get("is_quota_error")
+        or stats.get("is_rate_limit")
+        or stats.get("last_canceled")
+    ):
+        return {}
+    err_blob = " ".join(
+        str(x) for x in (stats.get("last_error"), stats.get("last_planner_error")) if x
+    )
+    if err_blob and (
+        _common.is_hard_quota_exhausted(err_blob)
+        or _common.is_transient_rate_limit(err_blob)
+    ):
+        return {}
+
+    prof = _common.load_threshold_profile(db_path)
+    if _safe_int(stats.get("ctx"), default=0) >= prof["tier2"]:
+        return {}
+
+    last_planner: dict[str, Any] | None = None
+    for obj in reversed(tail_entries):
+        if isinstance(obj, dict) and obj.get("type") == "PLANNER_RESPONSE":
+            last_planner = obj
+            break
+    if _common.is_handoff_only_reply(last_planner):
+        return {}
+
+    latest_human_step, last_handoff_step = _scan_latest_user_and_handoff_steps(transcript_path)
+    if last_handoff_step >= 0 and last_handoff_step > latest_human_step:
+        return {}
+
+    if stats.get("last_planner_called_ask_question") is True:
+        return {}
+
+    lineage_row: dict[str, Any] | None = None
+    with contextlib.suppress(Exception):
+        lineage_row = lineage_db.get_session_lineage(cid, db_path=db_path)
+    model_name_hint = str(payload.get("modelName") or "")
+    in_plan_mode, _ = _detect_in_plan_mode(
+        tail_entries, transcript_path, model_name_hint, ctx_state, lineage_row
+    )
+    if in_plan_mode:
+        return {}
+
+    if _inspect_active_swarm(cid, artifact_dir):
+        return {}
+
+    last_step_val = _safe_int(stats.get("last_step"), default=latest_tail_step)
+    if (
+        ctx_state.get("last_stop_reason") == "USER_CANCELED"
+        or ctx_state.get("last_stop_fully_idle") is False
+    ):
+        with contextlib.suppress(Exception):
+            _update_ctx_state(
+                ctx_state_path,
+                {
+                    "last_stop_reason": "NO_TOOL_CALL",
+                    "last_stop_fully_idle": True,
+                    "last_stop_step": last_step_val,
+                    "last_stop_ts": time.time(),
+                },
+                strict=False,
+            )
+
+    # Gate 6: Dual Loop Cap (survives continuationActive=false quirk, P0-3 & P1-2)
+    raw_exec_num = payload.get("executionNum")
+    cont_active = bool(payload.get("continuationActive"))
+    if raw_exec_num is None and cont_active:
+        return {}
+
+    exec_num = _safe_int(raw_exec_num, default=0)
+    if exec_num >= MAX_STOP_EXECUTION_NUM_HARD:
+        return {}
+
+    prev_rev_raw = ctx_state.get("stall_continue_ledger_rev")
+    prev_rev = (
+        int(prev_rev_raw)
+        if isinstance(prev_rev_raw, int) and not isinstance(prev_rev_raw, bool)
+        else None
+    )
+    prev_user_step_raw = ctx_state.get("stall_continue_user_step")
+    prev_user_step = (
+        int(prev_user_step_raw)
+        if isinstance(prev_user_step_raw, int) and not isinstance(prev_user_step_raw, bool)
+        else None
+    )
+    total_in_gen = _safe_int(ctx_state.get("stall_continue_total_in_gen"), default=0)
+    if total_in_gen >= MAX_STOP_CONTINUES_PER_GEN:
+        return {}
+
+    ledger_rev = _safe_int(ledger.get("revision"), default=1)
+    ledger_progressed = prev_rev is not None and ledger_rev > prev_rev
+    human_intervened = prev_user_step is not None and latest_human_step > prev_user_step
+    effective_count = (
+        0
+        if (ledger_progressed or human_intervened)
+        else _safe_int(ctx_state.get("stall_continue_count"), default=0)
+    )
+    if effective_count >= MAX_STOP_CONTINUES_NO_PROGRESS or (
+        not ledger_progressed and exec_num >= MAX_STOP_CONTINUES_NO_PROGRESS
+    ):
+        return {}
+
+    new_count = effective_count + 1
+    new_total_in_gen = total_in_gen + 1
+    now_ts = time.time()
+
+    # Strict Pre-Continue Persist (P0-3): abort to '{}' on ANY write error
+    try:
+        _update_ctx_state(
+            ctx_state_path,
+            {
+                "stall_continue_count": new_count,
+                "stall_continue_ledger_rev": ledger_rev,
+                "stall_continue_user_step": latest_human_step,
+                "stall_continue_total_in_gen": new_total_in_gen,
+                "stall_continue_last_ts": now_ts,
+                "last_stop_reason": "NO_TOOL_CALL",
+                "last_stop_fully_idle": True,
+                "last_stop_step": last_step_val,
+                "last_stop_ts": now_ts,
+            },
+            strict=True,
+        )
+    except Exception:
+        return {}
+
+    # Gate 7: Best-effort SQLite stall_state sync (bump_revision=False) + emit bounded continue
+    with contextlib.suppress(Exception):
+        lineage_db.update_task_ledger(
+            root_lineage_id,
+            stall_state_patch={
+                "inner_stop_continues": new_count,
+                "inner_last_rev": ledger_rev,
+                "inner_last_cid": cid,
+            },
+            bump_revision=False,
+            updated_by_cid=cid,
+            db_path=db_path,
+        )
+
+    lang = _common.resolve_runtime_lang(db_path=db_path)
+    unfinished_count = _safe_int(summary.get("unfinished_count"), default=actionable_count)
+    active_item = summary.get("active_item") if isinstance(summary.get("active_item"), dict) else {}
+    item_id = str(active_item.get("id") or ledger.get("current_item_id") or "next").strip()
+    item_title = str(active_item.get("title") or "").strip()
+
+    reason = _build_stop_continue_reason(
+        attempt_k=new_count,
+        max_k=MAX_STOP_CONTINUES_NO_PROGRESS,
+        ledger_rev=ledger_rev,
+        unfinished_count=unfinished_count,
+        item_id=item_id,
+        item_title=item_title,
+        lang=lang,
+    )
+    return {
+        "decision": "continue",
+        "reason": reason,
+    }
+
+
 def _handle_pre_invocation(
     payload: dict[str, Any],
     cid: str,
@@ -950,6 +1436,9 @@ def _handle_pre_invocation(
             in_plan_mode=in_plan_mode,
             lang=lang,
         )
+        answer_first = _detect_pre_invocation_answer_first(payload, tail_entries, lang=lang)
+        if answer_first:
+            prompt_text = f"{prompt_text}\n{answer_first}"
         return {
             "terminationBehavior": "",
             "injectSteps": [
@@ -980,6 +1469,9 @@ def _handle_pre_invocation(
         outer_threshold=outer_threshold,
         lang=lang,
     )
+    answer_first = _detect_pre_invocation_answer_first(payload, tail_entries, lang=lang)
+    if answer_first:
+        prompt_text = f"{prompt_text}\n{answer_first}"
     return {
         "terminationBehavior": "",
         "injectSteps": [
@@ -1004,7 +1496,7 @@ def main() -> dict[str, Any]:
         return {}
 
     event = str(payload.get("hookEventName") or "").strip()
-    if event not in ("PreInvocation", "PostInvocation"):
+    if event not in ("PreInvocation", "PostInvocation", "Stop"):
         return {}
 
     cid = str(
@@ -1020,6 +1512,8 @@ def main() -> dict[str, Any]:
 
     if event == "PostInvocation":
         return _handle_post_invocation(cid, artifact_dir, transcript_path)
+    if event == "Stop":
+        return _handle_stop(payload, cid, artifact_dir, transcript_path)
     return _handle_pre_invocation(payload, cid, artifact_dir, transcript_path)
 
 

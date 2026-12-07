@@ -2,32 +2,36 @@
 name: session-handoff-monitor
 description: >-
   Supervise one or more Antigravity conversations with a zero-token background
-  sentinel, SQLite lineage and 3-phase CAS handoff locks, trigger /handoff at
-  450k tokens (retryable force-inject past 512k; customizable via thresholds.json), assemble deterministic
-  prompts with runtime anchors, spawn pinned continuation sessions in the same
-  project and true model (including Orchestrator), distinguish 429 rate limits
-  from weekly quota exhaustion, guard active Swarm workers, recover RPC/API
-  errors, handle server restarts, and self-handoff the monitor at 450k. Use
-  when monitoring Antigravity sessions, configuring auto-handoff,
+  sentinel, SQLite lineage, Task Ledgers, and 3-phase CAS handoff locks,
+  trigger /handoff at 450k tokens (retryable force-inject past 512k;
+  customizable via thresholds.json), supervise autonomous task stalls via
+  TASK_STALLED_IDLE with 90s->180s->300s backoff and safety vetoes, assemble
+  deterministic prompts with P0 unanswered-turn hoisting, authoritative
+  execution contracts, Step-0 verification, and runtime anchors, spawn pinned
+  continuation sessions in the same project and true model (including
+  Orchestrator), distinguish 429 rate limits from weekly quota exhaustion,
+  guard active Swarm workers, recover RPC/API errors, handle server restarts,
+  and self-handoff the monitor at 450k. Use when monitoring Antigravity
+  sessions, configuring auto-handoff, managing cross-generation Task Ledgers,
   adding/pausing/resuming/adopting monitored slots, or switching daytime voice
   vs. overnight silent supervision.
 ---
 
-# Session Handoff Monitor (V2.1)
+# Session Handoff Monitor (V2.2)
 
-Supervise local Antigravity conversations continuously across context resets before built-in compaction degrades memory.
+Supervise local Antigravity conversations continuously across context resets and autonomous execution stalls before built-in compaction or premature idle stops degrade progress.
 
 ## Zero Global Hook Declaration
 
-Phase 1 (`session-handoff-monitor` V2.1) deploys **zero global or workspace `hooks.json`**. All supervision runs out-of-process via the zero-token `sentinel.py` poller, `handoff_helper.py` CLI, and SQLite lineage/lock coordination (`lineage.sqlite`), leaving Antigravity native `PreToolUse` / `PostInvocation` behavior untouched.
+The outer `session-handoff-monitor` skill (V2.2) deploys **zero global or workspace `hooks.json`**. All outer supervision runs out-of-process via the zero-token `sentinel.py` poller, `handoff_helper.py` CLI, and SQLite lineage/lock/ledger coordination (`lineage.sqlite`), leaving Antigravity native `PreToolUse` behavior untouched. When the optional inner `agy-context-handoff` 3-event plugin (`PreInvocation`, `PostInvocation`, `Stop`) is also installed, both layers coordinate seamlessly through shared `lineage.sqlite` and read-only inspection of `ctx_state.json`.
 
 ## Files Beside This Skill
 
 - Extensible UI model catalog: [models.json](./config/models.json)
-- SQLite lineage ledger & 3-phase CAS lock: [lineage_db.py](./scripts/lineage_db.py)
-- Shared utilities, incremental transcript cache, anchors & Swarm guard: [_common.py](./scripts/_common.py)
-- Zero-token background sentinel: [sentinel.py](./scripts/sentinel.py)
-- State, prepare, extract, prompt assembly, adopt, spawn & pin CLI: [handoff_helper.py](./scripts/handoff_helper.py)
+- SQLite lineage ledger, `task_ledgers` & 3-phase CAS lock: [lineage_db.py](./scripts/lineage_db.py)
+- Shared utilities, incremental transcript cache, P0 intent detection, execution-contract reconciliation, read-only git breakpoint fingerprints, anchors & Swarm guard: [_common.py](./scripts/_common.py)
+- Zero-token background sentinel (with `TASK_STALLED_IDLE` anti-stall supervision): [sentinel.py](./scripts/sentinel.py)
+- State, prepare, stall-nudge, ledger, extract, prompt assembly, adopt, spawn & pin CLI: [handoff_helper.py](./scripts/handoff_helper.py)
 
 For all general Windows four-layer routing, tool flags, Chromium AXTree retry, minimized-window silent restore, `cua-driver` / `windows-mcp` usage, and physical mouse/keyboard voice redlines, **load and follow the `windows-computer-use` skill** (if installed in your environment; otherwise always prefer pure background UIA inspection before any foreground mouse/keyboard fallback).
 
@@ -41,7 +45,7 @@ For all general Windows four-layer routing, tool flags, Chromium AXTree retry, m
    - **Retryable 512k Force-Inject**: If `[handoff-req:<request_id>]` (or legacy `/handoff`) has not landed in `transcript.jsonl` (`last_handoff_step <= sent_step`) while `ctx > force_inject_threshold` (default `512,000`), `sentinel.py` emits `HANDOFF_FORCE_INJECT` with `attempt: 1..3`. Retries are capped at **3 attempts**, gated by either **60 s cooldown** since `force_injected_at` or a **`>= 8,000` token jump** since `last_force_inject_ctx` with a **`>= 15 s` minimum debounce**. Hard quota exhaustion (`is_quota_error: true`) always takes priority over 450k/512k handoff nudges.
 
 2. **Delivery Channel Split (Project Boundary)**:
-   - **Same `projectId` (`delivery_mode = send_message`)**: Call `send_message` directly with Template A rendered by `prepare-handoff` (zero UI disruption, works while screen is locked). Template A resolves `~/.gemini/config/plugins/mattpocock-skills/skills/handoff/SKILL.md` dynamically from `Path.home()` (when installed) because `<SYSTEM_MESSAGE>` does not expand slash commands, and explicitly overrides `/handoff`'s default `%TEMP%` path with the canonical handoff path.
+   - **Same `projectId` (`delivery_mode = send_message`)**: Call `send_message` directly with Template A rendered by `prepare-handoff` / `prepare-stall-nudge` (zero UI disruption, works while screen is locked). Template A resolves `~/.gemini/config/plugins/mattpocock-skills/skills/handoff/SKILL.md` dynamically from `Path.home()` (when installed) because `<SYSTEM_MESSAGE>` does not expand slash commands, and explicitly overrides `/handoff`'s default `%TEMP%` path with the canonical handoff path.
    - **Different `projectId` (`delivery_mode = windows_mcp`)**: `send_message` is rejected across projects. Deliver single-line Template B via the **Cross-Project Delivery** procedure below.
 
 3. **Model Fidelity, Unknown-Model Resilience & Phase 0 Orchestrator Scope**:
@@ -51,8 +55,9 @@ For all general Windows four-layer routing, tool flags, Chromium AXTree retry, m
      - Live verification confirms `CreateConversation(model="gemini-pro-orchestrator")` and `gemini-pro-orchestrator-neon` return HTTP 200 and keep `PLANNER_RESPONSE.model` set to the Orchestrator model ID across execution turns (no silent downgrade to `flash`).
      - However, `CreateConversation` exposes no `mode` parameter and **does not automatically enable UI Plan mode** (no `<plan_execute_protocol>` injection, no `Plan mode is off` transition, and no automatic switch to `orchestratorExecutorModel`). When `spawn` reports `orchestrator_enabled: true`, include `orchestrator_plan_mode_note` in the handoff report so the user can toggle Plan mode in UI if two-phase planning is needed.
 
-4. **SQLite Lineage, 3-Phase CAS Locks & Concurrency Safety**:
-   - `lineage.sqlite` (`lineage` + `handoff_locks`, WAL mode, `BEGIN IMMEDIATE`) is the single authoritative multi-generation ledger; `monitor-state.json` stores slim active-slot pointers.
+4. **SQLite Lineage, Task Ledgers, 3-Phase CAS Locks & Concurrency Safety**:
+   - `lineage.sqlite` (`lineage`, `handoff_locks`, and `task_ledgers`, WAL mode, `BEGIN IMMEDIATE`, zero FTS5 tables) is the single authoritative multi-generation store; `monitor-state.json` stores slim active-slot pointers.
+   - `task_ledgers` (keyed by `root_lineage_id`, serialized atomic mirror to `<handoffs_dir>/<root_lineage_id>/task_ledger.json` via `.task_ledger.json.lock`) stores structured `goal`, `execution_mode` (`autonomous | awaiting_user | paused | completed`), monotonic `revision` (optimistic CAS via `--expected-revision`, no-op protected), `items`, `acceptance_criteria`, `idempotency_checks`, read-only `breakpoint`, and `stall_state`. Setting `--mode completed` enforces a completion gate while non-skipped items remain unfinished unless `--force-complete` is explicitly passed.
    - All state mutations (`add`, `mode`, `mark`, `adopt`, `spawn`, `self-update`, and `sentinel --auto-adopt`) run through `_common.mutate_state_atomic` (short file lock around re-read -> in-memory patch -> atomic replace; zero HTTP RPC inside the lock) so concurrent updates never clobber each other.
    - `spawn` acquires a 3-phase CAS lease (`preparing` -> `created` -> `committed`, reverting to `aborted` if `CreateConversation` raises; `mark_lock_created` and `commit_handoff` enforce strict ownership CAS):
      - If `committed`: returns `already_committed` and adopts the leaf descendant without creating a duplicate window.
@@ -61,11 +66,17 @@ For all general Windows four-layer routing, tool flags, Chromium AXTree retry, m
    - `sentinel.py` checks `resolve_leaf_descendant(cid)` and `inspect_lock(cid)` first: committed descendants trigger `SLOT_ADOPT`, while active `preparing` / `created` locks set `lock_deferred: true` and skip that cycle.
    - `CreateConversation` attaches `tags: ["lineage:<root_id>", "parent:<old_cid>", "gen:<N>"]` (verified persisted in `GetConversation` by Phase 0 Verification 5A; never use `ListConversations`).
 
-5. **429 Rate Limit vs. Weekly Quota Exhaustion, Freshness & Swarm Guard**:
+5. **Phase 3 Continuity Guarantees (`build-prompt` & `TASK_STALLED_IDLE`)**:
+   - **P0 Unanswered User Message Hoisting**: `build-prompt` calls `detect_pending_user_turn(...)` and hoists `[P0 UNANSWERED USER MESSAGE — ADDRESS FIRST]` (`<= 1,100` chars, 35%/65% head+tail overflow capping) **above** `opening_prompt` so unanswered user questions, stop/correction directives, or unacted latest turns are answered FIRST in the continuation session.
+   - **Authoritative `execution_mode` Contract**: When a Task Ledger exists, `reconcile_execution_contract(...)` prepends `[AUTHORITATIVE EXECUTION CONTRACT · mode=<mode>]` directly onto `opening_prompt`, overriding any conflicting standby/resume prose in custom handoff text.
+   - **Cross-Project Breakpoint CWD Safety & Step-0 Verification**: `build-prompt` only captures a live read-only UTF-8/CJK-safe git fingerprint (`GIT_OPTIONAL_LOCKS=0`, `core.quotePath=false`, `cwd_basename` only, `<= 10` dirty paths) when `--cwd <workspace_dir>` is explicitly passed; omitting `--cwd` reuses the workspace's already-stored `ledger.breakpoint` so the monitor's own repo never poisons a monitored slot. Prompts inject a shell-portable `[Step-0 Pre-Mutation Verification]` command (`verify --root-lineage-id "<root_lineage_id>"`) and a priority-budgeted `<= 4,000`-char `RUNTIME_ANCHOR` (skipping Gen-2+ `step 0` machine prompts to prevent stale directive leakage).
+   - **No-Ledger Zero-Impact**: When a monitored slot has no Task Ledger, `sentinel.py` emits zero `TASK_STALLED_IDLE` events and `build-prompt` preserves exact V2.1 output.
+
+6. **429 Rate Limit vs. Weekly Quota Exhaustion, Freshness & Swarm Guard**:
    - **Transient 429 (`is_rate_limit: true, is_quota_error: false`)**: Keep normal exponential backoff recovery via `ERROR_IDLE` / `HANDOFF_ERROR_IDLE`.
    - **Hard / Weekly Quota Exhaustion (`is_quota_error: true`)**: Stop nudging immediately, **never click `Enable Overages`**, alert the user (voice in daytime) to switch models manually, and run `mark --state "<STATE>" <slot> --wait-after-step <last_step> --clear-timeout`.
    - **Freshness Anchor Separation**: `--sent-step` records `handoff_initial_requested_at` for handoff `.md` freshness (`min_mtime = handoff_initial_requested_at - 5s`). Subsequent `--wait-after-step` / `--refresh-timeout` calls advance only the timeout clock (`handoff_requested_at`) so valid handoff docs are never falsely rejected as stale.
-   - **Swarm `members.json` Guard**: Before emitting `HANDOFF_NEEDED`, `sentinel.py` inspects `.system_generated/swarm/members.json` and attaches `active_swarm_workers` (`role != "coordinator"` and `not killed`). `prepare-handoff` injects a Swarm safe wrap-up reminder.
+   - **Swarm `members.json` Guard**: Before emitting `HANDOFF_NEEDED` or `TASK_STALLED_IDLE`, `sentinel.py` inspects `.system_generated/swarm/members.json` and checks active Swarm workers (`role != "coordinator"` and `not killed`) and running subagents.
    - **Non-blocking coordinator**: Never call `ask_question` inside the monitor itself; report decisions/alerts in plain text (plus daytime voice when urgent).
 
 ---
@@ -119,7 +130,7 @@ All four-layer routing, minimized-window silent restore (Layer 1), Chromium AXTr
      ```powershell
      python -X utf8 "<SKILL_DIR>\scripts\sentinel.py" --state "<STATE_PATH>" --interval 30 --heartbeat 10800 [--db "<LINEAGE_DB>"]
      ```
-     (Use `--interval 15` whenever any slot is `handoff_requested`. **Operational note on `--auto-adopt`**: in Phase 1 with only this external monitor, keep `--auto-adopt` **off** by default and run `handoff_helper.py adopt` explicitly upon `SLOT_ADOPT`; enable `--auto-adopt` only when concurrent inner-layer handoffs are running.)
+     (Use `--interval 15` whenever any slot is `handoff_requested`. **Operational note on `--auto-adopt`**: when running only this external monitor, keep `--auto-adopt` **off** by default and run `handoff_helper.py adopt` explicitly upon `SLOT_ADOPT`; enable `--auto-adopt` only when concurrent inner-layer handoffs are running.)
    - Register 2-hour fallback cron via `schedule(CronExpression="15 */2 * * *", IsDaemon=false)` that runs `manage_task(Action="list")` and restarts `sentinel.py` if missing.
    - End the turn with no further tool calls so waiting costs zero tokens.
 
@@ -136,7 +147,7 @@ Process every item in `events`, verify completion criteria, and restart `sentine
     ```powershell
     python -X utf8 "<SKILL_DIR>\scripts\handoff_helper.py" adopt --state "<STATE>" <slot>
     ```
-  - Transitively catches up Gen `k -> ... -> N` to the leaf descendant and updates `monitor-state.json` atomically. Report the adoption (`old_cid` -> `new_cid`, `generation`, `chain`) and restart `sentinel.py`.
+  - Transitively catches up Gen `k -> ... -> N` to the leaf descendant, resets stall-nudge tracking fields, and updates `monitor-state.json` atomically. Report the adoption (`old_cid` -> `new_cid`, `generation`, `chain`) and restart `sentinel.py`.
 
 - **`RPC_UNAVAILABLE` (3 consecutive `GetConversation` failures, missing LS env vars, or immediate HTTP 401/403/ConnectionRefused)**:
   - Inspect `error` and `consecutive_failures`:
@@ -162,12 +173,12 @@ Process every item in `events`, verify completion criteria, and restart `sentine
   4. Mark `handoff_helper.py mark --state "<STATE>" <slot> --force-injected --ctx <ctx>` and restart `sentinel.py --interval 15`. (After attempt 3, sentinel stops retrying automatically.)
 
 - **`HANDOFF_READY` (freshness-verified handoff reply + `RUN_STATE_IDLE`)**:
-  1. Assemble the verified continuation prompt (reconciling voice clause, extracting full-transcript anchors within 4,000 chars, and injecting YAML metadata + full ancestor chain into the handoff `.md`):
+  1. Assemble the verified continuation prompt (hoisting any P0 unanswered user message, reconciling authoritative `execution_mode`, adding Step-0 pre-mutation verification, reconciling voice clause, extracting full-transcript anchors within 4,000 chars, and injecting YAML metadata + full ancestor chain into the handoff `.md`):
      ```powershell
      python -X utf8 "<SKILL_DIR>\scripts\handoff_helper.py" build-prompt `
-       --state "<STATE>" <slot> --out "<SCRATCH>\prompt-<slot>-gen<N>.txt" [--handoff-doc "<path>"]
+       --state "<STATE>" <slot> --out "<SCRATCH>\prompt-<slot>-gen<N>.txt" [--handoff-doc "<path>"] [--cwd "<workspace_dir>"]
      ```
-     Review the JSON summary (`handoff_doc_validation`, `inferred_model`, `model_evidence`, `opening_prompt_extracted`, `ancestors_count`).
+     Review the JSON summary (`handoff_doc_validation`, `inferred_model`, `model_evidence`, `opening_prompt_extracted`, `ancestors_count`, `pending_user_turn`, `ledger_mode`). Omit `--cwd` for cross-project slots so the stored workspace `ledger.breakpoint` is preserved untouched.
   2. Spawn & rotate pin (3-phase CAS idempotent; pass captured `--ui-model` or verified `--model` explicitly):
      ```powershell
      python -X utf8 "<SKILL_DIR>\scripts\handoff_helper.py" spawn `
@@ -175,6 +186,17 @@ Process every item in `events`, verify completion criteria, and restart `sentine
        --model "<verified_model_id>" --handoff-doc "<handoff_md_path>"
      ```
   3. **Done when**: `spawn` succeeds (or cleanly reports `already_committed` / `recovered_from_created`), `pin_results` succeeded (`new_pinned: true`, `old_unpinned: true`), `sentinel.py --once` confirms the new session is `RUN_STATE_RUNNING`, clickable `conversation://` links and the handoff `file:///` link are reported, **if `orchestrator_enabled: true` the `orchestrator_plan_mode_note` (Phase 0 Verification 4) is explicitly reported to the user**, and `sentinel.py` is restarted (`--interval 30` if all active slots are `watching`, else `--interval 15`).
+
+- **`TASK_STALLED_IDLE` (autonomous Task Ledger unfinished while `watching` slot is `RUN_STATE_IDLE` below `threshold`)**:
+  - Emitted only after `90s -> 180s -> 300s` backoff (max 3 attempts; auto-resets on `ledger.revision` bump or new human `USER_INPUT`, never on `[stall-nudge:...]`) and ONLY when all safety vetoes pass (not `USER_CANCELED` via `last_canceled` or `ctx_state.json`, no pending background `run_command`/`schedule` via `has_pending_background_task` or `ctx_state.json` `last_stop_fully_idle=false`, not `ask_question`, not `in_plan_mode`, no active Swarm/subagent, no terminal/quota error, no active handoff lock).
+  1. Run `prepare-stall-nudge` to re-verify freshness, ledger mode, locks, Swarm, and backoff cap:
+     ```powershell
+     python -X utf8 "<SKILL_DIR>\scripts\handoff_helper.py" prepare-stall-nudge --state "<STATE>" <slot>
+     ```
+     If `"should_nudge": false`, skip delivery (log `skip_reason`) and restart `sentinel.py`.
+  2. Deliver `prompt_text` via `send_message` (Template A) or Cross-Project Delivery (strictly single-line Template B), both carrying `[stall-nudge:<nudge_id>]` (automatically filtered from structured anchors).
+  3. Run the emitted `mark` command (includes `--reset-stall-nudges` before `--stall-nudge-step <last_step> --stall-nudge-rev <rev>` automatically when `recovered=true`; updates slot fields and SQLite `stall_state_json` without bumping `ledger.revision`).
+  4. Restart `sentinel.py`. If all 3 attempts are exhausted with no ledger progress, report the stall to the user instead of looping further.
 
 - **`HANDOFF_IDLE_UNCONFIRMED` / `HANDOFF_TIMEOUT` / `HANDOFF_NO_ACK` / `HANDOFF_ERROR_IDLE`**:
   - `HANDOFF_IDLE_UNCONFIRMED`: inspect `extract <cid> --state "<STATE>"`. If it is a valid interim acknowledgement waiting on subagents/Swarm, run `mark --state "<STATE>" <slot> --wait-after-step <last_planner_step>` (extends timeout without shifting `handoff_initial_requested_at`) and restart `--interval 15`. If the doc failed freshness or the session stopped without writing a handoff, resend once.
@@ -194,13 +216,13 @@ Process every item in `events`, verify completion criteria, and restart `sentine
 
 ---
 
-## V2.1 Disk Footprint & In-Place Upgrade Notes
+## V2.2 Disk Footprint & In-Place Upgrade Notes
 
-Keep per-run monitor state (`monitor-state.json`, `monitor-log.jsonl`, prompt files) inside the monitor's `scratch/` directory, never inside a project workspace. Upgrading from V2 introduces the following disk paths and behaviors:
+Keep per-run monitor state (`monitor-state.json`, `monitor-log.jsonl`, prompt files) inside the monitor's `scratch/` directory, never inside a project workspace. Upgrading from V2 / V2.1 introduces the following disk paths and behaviors:
 
-- **SQLite Lineage & Lock Ledger**: `ANTIGRAVITY_LINEAGE_DB` -> `~/.gemini/config/plugin-data/agy-context-handoff/lineage.sqlite` (fixed canonical path shared with `agy-context-handoff`, ignoring `PLUGIN_DATA`; WAL mode, zero FTS5 tables).
-- **Canonical Handoff Directory**: `ANTIGRAVITY_HANDOFFS_DIR` -> `~/.gemini/antigravity/handoffs/<root_lineage_id>/gen<N>.md` (and `anchors/` for >1,500-char overflow excerpts), with full compatibility for `%TEMP%` handoff docs.
-- **Phase-2-Ready Scratch Markers**: `<brain_root>/<self_cid>/scratch/monitor_role.flag` (monitor identity) and `<brain_root>/<old_cid>/scratch/handed_off.lock` (written on `commit_handoff`).
+- **SQLite Lineage, Lock & Task Ledger Store**: `ANTIGRAVITY_LINEAGE_DB` -> `~/.gemini/config/plugin-data/agy-context-handoff/lineage.sqlite` (fixed canonical path shared with `agy-context-handoff`, ignoring `PLUGIN_DATA`; WAL mode, zero FTS5 tables; existing V2.1 databases upgrade seamlessly in place with `CREATE TABLE IF NOT EXISTS task_ledgers`).
+- **Canonical Handoff & Ledger Mirror Directory**: `ANTIGRAVITY_HANDOFFS_DIR` -> `~/.gemini/antigravity/handoffs/<root_lineage_id>/gen<N>.md`, `task_ledger.json` (serialized atomic mirror written only when a ledger exists), and `anchors/` (for >1,500-char overflow excerpts and >800-char pending user turns), with full compatibility for `%TEMP%` handoff docs.
+- **Scratch Markers**: `<brain_root>/<self_cid>/scratch/monitor_role.flag` (monitor identity), `<brain_root>/<old_cid>/scratch/handed_off.lock` (written on `commit_handoff`), and optional inner plugin `<brain_root>/<cid>/scratch/ctx_state.json` (read-only telemetry for `USER_CANCELED` and `fullyIdle=false` vetoes).
 - **Zero-Loss Upgrade Migration**: Legacy V2 `monitor-state.json` `slot["history"]` entries are idempotently migrated into `lineage.sqlite` before slimming JSON fields.
 
 ---
@@ -209,10 +231,19 @@ Keep per-run monitor state (`monitor-state.json`, `monitor-log.jsonl`, prompt fi
 
 - **Add slot live** (if already `>= threshold`, default `450k`, kill running sentinel first, add, `prepare-handoff` + deliver + `mark`, then start `--interval 15`):
   `python -X utf8 "<SKILL_DIR>\scripts\handoff_helper.py" add --state "<STATE>" <cid>`
-- **Prepare handoff templates & request ID**:
+- **Manage a slot's Task Ledger** (unambiguous `--state <STATE> --slot <slot>`, or `--cid <cid>` / `--root-lineage-id <id>`):
+  ```powershell
+  python -X utf8 "<SKILL_DIR>\scripts\handoff_helper.py" ledger init --state "<STATE>" --slot <slot> --goal "<goal>" --item "T1:<title>"
+  python -X utf8 "<SKILL_DIR>\scripts\handoff_helper.py" ledger update --state "<STATE>" --slot <slot> --set-status T1=done --evidence "T1=<proof>"
+  python -X utf8 "<SKILL_DIR>\scripts\handoff_helper.py" ledger show --state "<STATE>" --slot <slot> --format markdown
+  python -X utf8 "<SKILL_DIR>\scripts\handoff_helper.py" ledger verify --state "<STATE>" --slot <slot> --cwd "<workspace_dir>"
+  python -X utf8 "<SKILL_DIR>\scripts\handoff_helper.py" ledger reset-stall --state "<STATE>" --slot <slot> --also-clear-ctx-state
+  ```
+- **Prepare handoff / stall-nudge templates**:
   `python -X utf8 "<SKILL_DIR>\scripts\handoff_helper.py" prepare-handoff --state "<STATE>" <slot> [--delivery-mode send_message|windows_mcp]`
-- **Assemble verified prompt + inject YAML/ancestors + runtime anchors**:
-  `python -X utf8 "<SKILL_DIR>\scripts\handoff_helper.py" build-prompt --state "<STATE>" <slot> --out "<PROMPT_FILE>" [--handoff-doc "<DOC>"]`
+  `python -X utf8 "<SKILL_DIR>\scripts\handoff_helper.py" prepare-stall-nudge --state "<STATE>" <slot> [--delivery-mode send_message|windows_mcp]`
+- **Assemble verified prompt + P0/contract/Step-0 + YAML/ancestors + runtime anchors**:
+  `python -X utf8 "<SKILL_DIR>\scripts\handoff_helper.py" build-prompt --state "<STATE>" <slot> --out "<PROMPT_FILE>" [--handoff-doc "<DOC>"] [--cwd "<WORKSPACE_DIR>"]`
 - **Adopt latest leaf descendant**:
   `python -X utf8 "<SKILL_DIR>\scripts\handoff_helper.py" adopt --state "<STATE>" <slot>`
 - **Inspect tail / extract**:

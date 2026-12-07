@@ -1,12 +1,12 @@
 {
   "name": "agy-context-handoff",
   "displayName": "AGY Context Handoff (C-Lite)",
-  "description": "Lightweight 2-event context budget notices, zero-focus-steal transactional session rollover, and on-demand multi-generation transcript search for Antigravity, sharing SQLite CAS locks with the outer monitor (configurable thresholds & en/zh-CN i18n).",
-  "version": "2.1.0",
+  "description": "Lightweight 3-event (PreInvocation/PostInvocation/Stop) context budget notices, unanswered-turn P0 preservation, SQLite Task Ledger & bounded anti-stall guard, read-only breakpoint verification, zero-focus-steal transactional rollover, and cross-generation transcript search for Antigravity (configurable thresholds & en/zh-CN i18n).",
+  "version": "2.2.0",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [
     "Assess current session context usage; if at a high-watermark breakpoint, write a 6-section handoff doc and roll over via agy_new_context.py (use --force-manual below 220k if explicitly requested)",
-    "Search ancestor session transcripts via search_lineage.py to recover exact historical decisions, errors, or command outputs",
-    "Summarize current session progress into the canonical 6-section handoff archive directory"
+    "Initialize, update, or verify the externalized Task Ledger and read-only git breakpoint via task_ledger.py",
+    "Search ancestor session transcripts via search_lineage.py to recover exact historical decisions, errors, or command outputs"
   ]
 }

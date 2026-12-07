@@ -13,6 +13,13 @@
         "command": "python -X utf8 hooks/hook_entry.py",
         "timeout": 10
       }
+    ],
+    "Stop": [
+      {
+        "type": "command",
+        "command": "python -X utf8 hooks/hook_entry.py",
+        "timeout": 10
+      }
     ]
   }
 }

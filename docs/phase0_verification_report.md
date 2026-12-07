@@ -177,3 +177,40 @@
 | Temporary workspace `.agents` dir | `<workspace>/.agents` | Removed; `AGENTS_EXISTS=False` |
 | Temporary probe temp dirs | `%TEMP%\agy_phase0_hook_*` | Removed; `TEMP_EXISTS=False` |
 | Global config directory | `~/.gemini/config/` | Read-only inspection only; zero writes |
+
+---
+
+## 7. Phase 3 Empirical Addendum (V2.2 `Stop` Hook, `PreInvocation` Flush Timing & `projectId` Discovery Boundary)
+
+> - **Probe Date**: 2026-12-08
+> - **Environment**: Windows + Antigravity LS (`ANTIGRAVITY_LS_VERSION=hub-2.38.0`) + `agy.exe` (`1.5.25`) + Python 3.12+
+> - **Isolation & Cleanup Statement**: Zero modifications to `~/.gemini/config/` or the project workspace (no `.agents/` created inside the repository); all temporary probes ran inside isolated `%TEMP%\agy_phase3_probe_<id>` directories with parent `ANTIGRAVITY_*` env vars stripped for CLI runs; zero secrets or tokens printed; all 3 LS probe sessions and 4 CLI probe sessions were deleted and verified absent (`HTTP 404` / `in_list_after_clean=false`) with all temporary directories removed.
+
+### 7.1 Summary of Phase 3 Probe Findings
+
+| ID | Verification Target | Verdict | Key Empirical Finding | Critical Impact on Phase 3 (V2.2) |
+| :--- | :--- | :--- | :--- | :--- |
+| **P3-A** | `CreateConversation` `projectId` / `.agents/` workspace discovery boundary (`hub-2.38.0`) | **Confirmed (Boundary)** | Omitting `projectId` sets `metadata.projectId: "outside-of-project"`. Passing an unregistered temp directory `%TEMP%\agy_phase3_probe_<id>` stores it verbatim in `metadata.projectId` (HTTP 200), but **`hook_fired: false`** — Antigravity LS does NOT mount unregistered paths as workspaces or discover `.agents/hooks.json` there (only registered workspace projects or `~/.gemini/config/`). | Keep isolated black-box tests executing `hook_entry.py` directly as subprocesses in `tempfile.TemporaryDirectory()`, never creating `.agents/` inside the repository. |
+| **P3-B** | `Stop` hook `stdin` schema & fail-open semantics (`agy.exe 1.5.25`, 4 cases / 5 runs / 24 events) | **Confirmed (PASS)** | Exact **14 `stdin` keys**: `artifactDirectoryPath`, `continuationActive`, `conversationId`, `cwd`, `error`, `executionNum`, `fullyIdle`, `hookEventName`, `lastUserInput`, `modelName`, `rootConversationId`, `terminationReason`, `transcriptPath`, `workspacePaths` (`invocationNum` and `initialNumSteps` are absent on `Stop`; `rootConversationId` is present). Both **`{}` + exit 0** and **0-byte stdout + exit 0** are **fail-open** (`rc=0`, `status="SUCCESS"`, zero stderr). | Select **`Stop`** (over `PostInvocation` `force_continue`) for Pillar 3 inner anti-stall: zero per-tool-call overhead, O(1) child/Swarm exemption via `rootConversationId`, and native `terminationReason` / `fullyIdle` / `error` / `executionNum` fields. |
+| **P3-C** | `Stop` hook continuation (`{"decision":"continue"}`) & **`continuationActive=false` quirk** | **Confirmed (CRITICAL QUIRK)** | `executionNum` is **0-indexed** (`0` on 1st `Stop`, not `1`). Returning `{"decision":"continue","reason":"..."}` injects a `SYSTEM_MESSAGE` (`source="SYSTEM"`), resumes `PreInvocation(invocationNum=1, initialNumSteps=3)` -> `PLANNER_RESPONSE` -> `PostInvocation(inv=1)` -> 2nd `Stop` (+82 ms after `PostInvocation`). On the 2nd `Stop`, `executionNum` incremented **`0 -> 1`**, **while `continuationActive` stayed `false`** (contradicting `hooks.md` §6; `hub-2.38.0` parity unverified due to P3-A). | **Never rely on `continuationActive` alone** (would cause an infinite token-burn loop). Enforce multi-layer loop protection: durable `ctx_state.json` counter (`stall_continue_count < 2` without `task_ledgers.revision` advancing, persisted with `strict=True` abort-on-write-error), independent `executionNum < 2` without progress + `executionNum < 4` hard intra-turn ceiling, `<= 8` per-generation cap, and block if `executionNum is None and continuationActive is True`. |
+| **P3-D** | `PreInvocation` transcript flush timing (Turn 1 & Turn 2 `-r` resume) | **Confirmed (PASS)** | On both Turn 1 and Turn 2 (`-r <cid>`), `PreInvocation(inv=0)` already observed the new `USER_INPUT` step flushed on disk (`marker_in_transcript=true`), and `stdin.lastUserInput` also held the stripped prompt. CLI `1.5.25` sets `stdin.transcriptPath` to `transcript_full.jsonl` (vs. `transcript.jsonl` in `hub-2.38.0`). | Use disk `entries` as primary source in `detect_pending_user_turn(...)`, enabling `stdin.lastUserInput` fallback only under strict flush-lag guards (`not entries`, or `invocationNum == 0` with `max_entry_step < initialNumSteps - 1` and trailing step `!= SYSTEM_MESSAGE`). |
+| **P3-E** | `PostInvocation` `force_continue` vs. `Stop` hook comparison | **Confirmed (Trade-off)** | Returning `{"terminationBehavior":"force_continue","injectSteps":[{"systemMessage":...}]}` on `PostInvocation(inv=0)` resumed 1 turn (`SYSTEM_MESSAGE`, `source="SYSTEM_SDK"`), but suppressed `Stop` on that turn (`executionNum` remained `0` on final `Stop`) and lacks `terminationReason`, `fullyIdle`, `error`, and `executionNum`. | Confirms `Stop` hook as the strictly safer anti-stall mechanism: fires only once when the loop terminates and cleanly vetoes `USER_CANCELED`, `ERROR`, `MAX_INVOCATIONS`, and `fullyIdle != true`. |
+
+### 7.2 Phase 3 Probe Matrix & Observations (`agy.exe 1.5.25`)
+
+| Case | Hook Under Test | Hook Output | Observed Behavior |
+| :--- | :--- | :--- | :--- |
+| Case 1 (`STOP_EMPTY_OBJ`) | `Stop` | `{}` + exit `0` | Completed cleanly (`rc=0`, `status="SUCCESS"`, empty stderr) — fail-open confirmed |
+| Case 2 (`STOP_EMPTY_RAW`) | `Stop` | 0-byte stdout + exit `0` | Completed cleanly (`rc=0`, `status="SUCCESS"`, empty stderr) — fail-open confirmed |
+| Case 3 (`STOP_CONTINUE_ONCE`) | `Stop` | 1st `Stop`: `{"decision":"continue","reason":"..."}`; 2nd `Stop`: `{}` | 1st `Stop` had `executionNum=0, continuationActive=false, terminationReason="NO_TOOL_CALL", fullyIdle=true, error=""`; injected step 2 `SYSTEM_MESSAGE`, ran `PreInvocation(inv=1, initSteps=3)` -> `PLANNER_RESPONSE` -> `PostInvocation(inv=1)` -> 2nd `Stop` (+82 ms) with **`executionNum=1` and `continuationActive=false`** |
+| Case 4 (`POST_FORCE_CONTINUE`) | `PostInvocation` | `inv=0`: `{"terminationBehavior":"force_continue","injectSteps":[...]}` | Resumed 1 turn via `SYSTEM_SDK` message; suppressed `Stop` on `inv=0` (`executionNum` stayed `0` on final `Stop`); no `terminationReason` / `fullyIdle` visibility |
+| Turn 2 Resume (`-r <cid>`) | `PreInvocation` | `{}` + exit `0` | `PreInvocation(inv=0, initSteps=3)` saw all 3 lines including `[2: USER_INPUT(USER_EXPLICIT, DONE)]` already flushed on disk and reflected in `stdin.lastUserInput` |
+
+### 7.3 Phase 3 Cleanup & Zero-Residue Audit
+
+| Cleanup Target | Count / Path | Verification Result |
+| :--- | :--- | :--- |
+| Temporary LS probe sessions (P3-A) | 3 (`<probe-p3-ls-1>` .. `<probe-p3-ls-3>`) | All `DeleteConversation` returned HTTP 200; follow-up `GetConversation` returned **HTTP 404** |
+| Temporary CLI probe sessions (P3-B..E) | 4 (`<probe-p3-cli-1>` .. `<probe-p3-cli-4>`) | Deleted via `agy.exe conversations clean -y` (`rc=0`, `in_list_after_clean=false`) and residual CLI brain dirs removed (`EXISTS=False`) |
+| Temporary probe temp dirs | `%TEMP%\agy_phase3_probe_*` | Removed (`TEMP_DIR_EXISTS=False`, `REMAINING_PROBES=0`) |
+| Workspace `.agents` & global `~/.gemini/config/` | `<workspace>/.agents`, `~/.gemini/config/` | Never created / never modified (`WS_AGENTS=False`) |

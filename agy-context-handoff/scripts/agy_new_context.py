@@ -39,6 +39,8 @@ from _common import (
     atomic_write_text,
     call_conv_service,
     classify_voice_clause_mode,
+    collect_breakpoint_fingerprint,
+    detect_pending_user_turn,
     extract_opening_prompt,
     extract_structured_anchors,
     format_continuation_title,
@@ -52,7 +54,11 @@ from _common import (
     normalize_voice_clause_for_lang,
     now_iso,
     read_entries_prefer_full,
+    reconcile_execution_contract,
     reconcile_voice_clause,
+    render_p0_pending_banner,
+    render_runtime_anchor_block,
+    render_step0_verification_clause,
     resolve_runtime_lang,
     save_state_atomic,
     validate_handoff_doc,
@@ -65,9 +71,12 @@ from lineage_db import (
     get_effective_voice_clause,
     get_lineage_ancestors,
     get_session_lineage,
+    get_task_ledger,
     inspect_lock,
     mark_lock_aborted,
     mark_lock_created,
+    resolve_root_lineage_id,
+    update_task_ledger,
     write_handed_off_lock_file,
 )
 
@@ -399,10 +408,12 @@ def _format_runtime_anchor_block(
     voice_clause: str,
     search_cli_path: str,
     root_anchor_fallback: str | None = None,
+    ledger: dict[str, Any] | None = None,
+    breakpoint_fp: dict[str, Any] | None = None,
+    task_ledger_cli_path: str | None = None,
     hard_cap: int = _HARD_ANCHOR_BLOCK_CAP,
     lang: str = DEFAULT_LANG,
 ) -> str:
-    is_zh = lang == "zh-CN"
     header_lines = _build_anchor_header_lines(
         root_lineage_id=root_lineage_id,
         generation=generation,
@@ -411,58 +422,20 @@ def _format_runtime_anchor_block(
         search_cli_path=search_cli_path,
         lang=lang,
     )
-    footer_line = RUNTIME_ANCHOR_END
-    header_text = "\n".join(header_lines)
-    overhead = len(header_text) + 1 + len(footer_line) + 1
-    body_budget = max(200, hard_cap - overhead)
-
-    body_lines: list[str] = []
     root_text = _extract_root_anchor_text(anchors_res) or (
         root_anchor_fallback.strip() if root_anchor_fallback else None
     )
     recent_items = _extract_recent_directives(anchors_res)
-
-    if root_text or recent_items:
-        if root_text:
-            body_lines.append(
-                "### Gen-0 根锚点（不可遗忘约束）"
-                if is_zh
-                else "### Gen-0 Root Anchor (Non-Negotiable Constraints)"
-            )
-            body_lines.append(root_text)
-        if recent_items:
-            body_lines.append(
-                "### 本代近期实质指令"
-                if is_zh
-                else "### Recent Substantive Directives"
-            )
-            for idx, item in enumerate(recent_items, start=1):
-                formatted = _format_anchor_entry(item, lang=lang)
-                if formatted:
-                    body_lines.append(f"{idx}. {formatted}")
-        body_text = "\n".join(body_lines).strip()
-    else:
-        raw = ""
-        if isinstance(anchors_res, str):
-            raw = anchors_res
-        elif isinstance(anchors_res, dict):
-            for key in ("rendered_block", "anchor_block", "formatted_block", "rendered", "formatted", "block", "text"):
-                val = anchors_res.get(key)
-                if isinstance(val, str) and val.strip():
-                    raw = val
-                    break
-        body_text = raw.replace(RUNTIME_ANCHOR_BEGIN, "").replace(RUNTIME_ANCHOR_END, "").strip()
-
-    if len(body_text) > body_budget:
-        ellipsis = "\n...[已按 4000 字符上限截断]" if is_zh else "\n...[truncated at 4000-char cap]"
-        cut = max(0, body_budget - len(ellipsis))
-        body_text = body_text[:cut].rstrip() + ellipsis
-
-    block = f"{header_text}\n{body_text}\n{footer_line}" if body_text else f"{header_text}\n{footer_line}"
-    if len(block) > hard_cap:
-        reserve = len(footer_line) + 1
-        block = block[: max(0, hard_cap - reserve)].rstrip() + "\n" + footer_line
-    return block
+    return render_runtime_anchor_block(
+        header_lines=header_lines,
+        root_anchor=root_text,
+        recent_directives=recent_items,
+        ledger=ledger,
+        breakpoint_fp=breakpoint_fp,
+        task_ledger_cli_path=task_ledger_cli_path,
+        hard_cap=hard_cap,
+        lang=lang,
+    )
 
 
 def _paths_equal(a: pathlib.Path, b: pathlib.Path) -> bool:
@@ -753,11 +726,16 @@ def main() -> int:
     ap.add_argument("--db", help="Optional path to lineage.sqlite")
     ap.add_argument("--handoffs-dir", help="Optional canonical handoffs directory")
     ap.add_argument("--brain-root", help="Optional Antigravity brain root directory")
+    ap.add_argument(
+        "--cwd",
+        help="Optional workspace working directory for read-only breakpoint fingerprint (defaults to current working directory)",
+    )
     args = ap.parse_args()
 
     brain_root = pathlib.Path(args.brain_root) if args.brain_root else get_brain_root()
     db_path = pathlib.Path(args.db) if args.db else get_default_db_path()
     handoffs_dir = pathlib.Path(args.handoffs_dir) if args.handoffs_dir else get_default_handoffs_dir()
+    effective_cwd = pathlib.Path(args.cwd) if args.cwd else pathlib.Path(os.getcwd())
     lang = resolve_runtime_lang(args.lang, db_path=db_path)
     is_zh = lang == "zh-CN"
     self_cid = (args.cid or os.environ.get("ANTIGRAVITY_CONVERSATION_ID") or "").strip()
@@ -773,6 +751,7 @@ def main() -> int:
     scratch_dir = conv_dir / "scratch"
     ctx_state_path = scratch_dir / "ctx_state.json"
     search_cli_path = str(pathlib.Path(__file__).resolve().parent / "search_lineage.py")
+    task_ledger_cli_path = str(pathlib.Path(__file__).resolve().parent / "task_ledger.py")
     threshold_prof = load_threshold_profile(db_path)
     sandbox_instruction = _build_sandbox_instruction(threshold_prof["outer_threshold"], lang=lang)
 
@@ -1074,7 +1053,11 @@ def main() -> int:
         warnings.append(f"partial_six_sections:found={sections_found},missing={missing_sections}")
 
     # Resolve lineage coordinates, project_id, model, and canonical archive path
-    root_lineage_id = (lin.get("root_lineage_id") if lin else None) or self_cid
+    root_lineage_id = (
+        (lin.get("root_lineage_id") if lin else None)
+        or resolve_root_lineage_id(self_cid, db_path=db_path)
+        or self_cid
+    )
     current_gen = max(1, _safe_int(lin.get("generation") if lin else None, default=1))
     next_gen = current_gen + 1
     canonical_doc = handoffs_dir / root_lineage_id / f"gen{current_gen}.md"
@@ -1265,8 +1248,32 @@ def main() -> int:
             "orchestrator_enabled": orch_enabled,
         })
 
+    # Phase 3: Load Task Ledger & capture read-only breakpoint fingerprint (bump_revision=False)
+    ledger: dict[str, Any] | None = None
+    with contextlib.suppress(Exception):
+        ledger = get_task_ledger(root_lineage_id, db_path=db_path, handoffs_dir=handoffs_dir)
+
+    breakpoint_fp: dict[str, Any] | None = None
+    if ledger is not None:
+        with contextlib.suppress(Exception):
+            breakpoint_fp = collect_breakpoint_fingerprint(
+                cwd=effective_cwd,
+                ledger=ledger,
+                cid=self_cid,
+            )
+        if breakpoint_fp is not None:
+            with contextlib.suppress(Exception):
+                ledger = update_task_ledger(
+                    root_lineage_id,
+                    breakpoint=breakpoint_fp,
+                    bump_revision=False,
+                    updated_by_cid=self_cid,
+                    db_path=db_path,
+                    handoffs_dir=handoffs_dir,
+                )
+
     # Unified YAML schema shared between inner agy_new_context.py and outer handoff_helper.py
-    yaml_metadata = {
+    yaml_metadata: dict[str, Any] = {
         "handoff_schema": "2.1",
         "lineage_id": root_lineage_id,
         "root_lineage_id": root_lineage_id,
@@ -1280,13 +1287,22 @@ def main() -> int:
         "voice_clause": voice_clause,
         "search_cli_path": search_cli_path,
     }
+    if ledger is not None:
+        yaml_metadata["task_ledger_path"] = str(ledger.get("mirror_path") or "")
+        yaml_metadata["execution_mode"] = str(ledger.get("execution_mode") or "")
     inject_handoff_metadata_and_ancestors(canonical_doc, yaml_metadata, updated_ancestors)
     if not _paths_equal(doc_path, canonical_doc):
         inject_handoff_metadata_and_ancestors(doc_path, yaml_metadata, updated_ancestors)
 
     # =========================================================================
-    # Step 5b: Opening prompt assembly + structured anchors + Phase 0 Verification 4 note
+    # Step 5b: Opening prompt assembly + P0 unanswered-turn hoisting + Execution Contract +
+    # Step-0 verification + priority-budgeted RUNTIME_ANCHOR + Phase 0 Verification 4 note
     # =========================================================================
+    ledger_mode = (
+        str(ledger.get("execution_mode") or "").strip().lower()
+        if ledger is not None
+        else ""
+    )
     if raw_prompt_file_text is not None:
         opening_prompt = _reconcile_voice_clause(raw_prompt_file_text, voice_clause)
         opening_source = "prompt_file"
@@ -1296,24 +1312,67 @@ def main() -> int:
     else:
         if is_zh:
             search_example = f'python -X utf8 "{search_cli_path}" search --doc "{canonical_doc}" --query "<关键词>"'
-            opening_prompt = (
-                f"请先完整读取交接文档 `{canonical_doc}`，核对已定方案、约束边界、当前进展与未决事项。"
-                f"如需查证前代原始命令输出、报错堆栈或原文措辞，请按需运行 `{search_example}` 回查（切勿盲猜）。"
-                f"读完交接文档后，若有未完成步骤请直接从断点继续推进（遵循既有方案与约束，无需停下来等待确认；{voice_clause}），"
-                "若正等待用户决策则汇报就绪待命。"
-            )
+            if ledger is not None and ledger_mode in ("awaiting_user", "paused"):
+                opening_prompt = (
+                    f"请先完整读取交接文档 `{canonical_doc}`，核对已定方案、约束边界、当前进展与未决事项。"
+                    f"如需查证前代原始命令输出、报错堆栈或原文措辞，请按需运行 `{search_example}` 回查（切勿盲猜）。"
+                    f"读完交接文档后，请先汇报当前状态与待确认事项并等待用户回复（{voice_clause}）。"
+                )
+            else:
+                opening_prompt = (
+                    f"请先完整读取交接文档 `{canonical_doc}`，核对已定方案、约束边界、当前进展与未决事项。"
+                    f"如需查证前代原始命令输出、报错堆栈或原文措辞，请按需运行 `{search_example}` 回查（切勿盲猜）。"
+                    f"读完交接文档后，若有未完成步骤请直接从断点继续推进（遵循既有方案与约束，无需停下来等待确认；{voice_clause}），"
+                    "若正等待用户决策则汇报就绪待命。"
+                )
         else:
             search_example = f'python -X utf8 "{search_cli_path}" search --doc "{canonical_doc}" --query "<keyword>"'
-            opening_prompt = (
-                f"Please read the handoff document `{canonical_doc}` in full first to review finalized decisions, constraints, current progress, and pending items. "
-                f"If you need to verify exact command outputs, stack traces, or verbatim wording from ancestor sessions, run `{search_example}` on demand (never guess). "
-                f"After reading the handoff document, resume directly from the breakpoint if unfinished steps remain (follow established decisions and constraints without stopping for confirmation; {voice_clause}), "
-                "or report ready and stand by if waiting on a user decision."
-            )
+            if ledger is not None and ledger_mode in ("awaiting_user", "paused"):
+                opening_prompt = (
+                    f"Please read the handoff document `{canonical_doc}` in full first to review finalized decisions, constraints, current progress, and pending items. "
+                    f"If you need to verify exact command outputs, stack traces, or verbatim wording from ancestor sessions, run `{search_example}` on demand (never guess). "
+                    f"After reading the handoff document, summarize current status and pending decisions and wait for the user ({voice_clause})."
+                )
+            else:
+                opening_prompt = (
+                    f"Please read the handoff document `{canonical_doc}` in full first to review finalized decisions, constraints, current progress, and pending items. "
+                    f"If you need to verify exact command outputs, stack traces, or verbatim wording from ancestor sessions, run `{search_example}` on demand (never guess). "
+                    f"After reading the handoff document, resume directly from the breakpoint if unfinished steps remain (follow established decisions and constraints without stopping for confirmation; {voice_clause}), "
+                    "or report ready and stand by if waiting on a user decision."
+                )
         opening_source = "synthesized"
+
+    reconciled_opening, contract_banner = reconcile_execution_contract(
+        opening_prompt,
+        ledger,
+        lang=lang,
+        task_ledger_cli_path=task_ledger_cli_path,
+        cid_hint=self_cid,
+    )
 
     lineage_root_anchor = lin.get("root_anchor_text") if lin else None
     overflow_dir = handoffs_dir / root_lineage_id / "anchors"
+    pending_turn = detect_pending_user_turn(
+        full_entries,
+        max_chars=800,
+        overflow_dir=overflow_dir,
+        cid=self_cid,
+        lang=lang,
+    )
+    p0_banner = render_p0_pending_banner(pending_turn, lang=lang, max_total_chars=1100)
+
+    has_bp_data = bool(
+        isinstance(breakpoint_fp, dict)
+        and (breakpoint_fp.get("is_git_repo") or breakpoint_fp.get("pending_idempotency_checks"))
+    )
+    step0_clause: str | None = None
+    if ledger is not None or has_bp_data:
+        step0_clause = render_step0_verification_clause(
+            root_lineage_id=root_lineage_id,
+            task_ledger_cli_path=task_ledger_cli_path,
+            lang=lang,
+        )
+
     header_probe = "\n".join(
         _build_anchor_header_lines(
             root_lineage_id=root_lineage_id,
@@ -1345,6 +1404,9 @@ def main() -> int:
         voice_clause=voice_clause,
         search_cli_path=search_cli_path,
         root_anchor_fallback=lineage_root_anchor,
+        ledger=ledger,
+        breakpoint_fp=breakpoint_fp,
+        task_ledger_cli_path=task_ledger_cli_path if ledger is not None else None,
         hard_cap=_HARD_ANCHOR_BLOCK_CAP,
         lang=lang,
     )
@@ -1352,9 +1414,13 @@ def main() -> int:
     orch_plan_note = _get_orchestrator_plan_mode_note(lang) if orch_enabled else None
 
     prompt_sections: list[str] = []
+    if p0_banner:
+        prompt_sections.append(p0_banner)
     if orch_enabled:
         prompt_sections.append(_get_orchestrator_continuation_banner(lang))
-    prompt_sections.append(opening_prompt)
+    prompt_sections.append(reconciled_opening)
+    if step0_clause:
+        prompt_sections.append(step0_clause)
     prompt_sections.append(anchor_block)
     final_prompt = "\n\n".join(prompt_sections) + "\n"
 
@@ -1473,6 +1539,22 @@ def main() -> int:
         "opening_prompt_source": opening_source,
         "anchor_block_chars": len(anchor_block),
         "search_cli_path": search_cli_path,
+        "task_ledger_cli_path": task_ledger_cli_path,
+        "pending_user_turn": {
+            "pending": bool(pending_turn.get("pending")),
+            "reason": pending_turn.get("reason"),
+            "intent_kind": pending_turn.get("intent_kind"),
+            "step_index": pending_turn.get("step_index"),
+            "overflow_file": pending_turn.get("overflow_file"),
+        },
+        "p0_hoisted": bool(p0_banner),
+        "task_ledger_present": ledger is not None,
+        "task_ledger_mode": ledger.get("execution_mode") if ledger is not None else None,
+        "task_ledger_revision": ledger.get("revision") if ledger is not None else None,
+        "task_ledger_path": ledger.get("mirror_path") if ledger is not None else None,
+        "execution_contract_injected": bool(contract_banner),
+        "step0_verification_injected": bool(step0_clause),
+        "breakpoint_captured": breakpoint_fp is not None,
         "committed_step_index": last_step,
         "recovered_from_created": False,
         "pin_results": pin_results,

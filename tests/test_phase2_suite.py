@@ -599,15 +599,14 @@ class TestPhase2ComplianceAndSync(Phase2IsolatedTestCase):
         event_keys = set(spec.keys()) - {"enabled"}
         self.assertEqual(
             event_keys,
-            {"PreInvocation", "PostInvocation"},
-            f"hooks.json must ONLY register PreInvocation and PostInvocation, got: {event_keys}",
+            {"PreInvocation", "PostInvocation", "Stop"},
+            f"hooks.json must ONLY register PreInvocation, PostInvocation, and Stop, got: {event_keys}",
         )
         self.assertNotIn("SessionStart", spec)
         self.assertNotIn("PreToolUse", spec)
         self.assertNotIn("PostToolUse", spec)
-        self.assertNotIn("Stop", spec)
 
-        for ev_name in ("PreInvocation", "PostInvocation"):
+        for ev_name in ("PreInvocation", "PostInvocation", "Stop"):
             handlers = spec[ev_name]
             self.assertIsInstance(handlers, list)
             self.assertEqual(len(handlers), 1)

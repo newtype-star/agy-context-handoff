@@ -196,3 +196,40 @@
 | 工作区临时 `.agents` 目录 | `<workspace>/.agents` | 已删除，`AGENTS_EXISTS=False`，`Get-ChildItem -Force` 确认不存在 |
 | 临时探针目录 | `%TEMP%\agy_phase0_hook_*` | 已删除，`TEMP_EXISTS=False`，通配检索返回空 |
 | 全局配置目录 | `~/.gemini/config/` | 全程仅只读查询 `config.json` 与 `session-handoff-monitor`，零写入 |
+
+---
+
+## 7. Phase 3 实证增补（V2.2 `Stop` Hook、`PreInvocation` 落盘时序与 `projectId` 发现边界）
+
+> - **实测时间**：2026-12-08
+> - **实测环境**：Windows + Antigravity LS (`ANTIGRAVITY_LS_VERSION=hub-2.38.0`) + `agy.exe` (`1.5.25`) + Python 3.12+
+> - **隔离与清洁声明**：全程未修改 `~/.gemini/config/` 与项目工作区（仓库内零 `.agents/` 创建）；全部隔离探针运行于 `%TEMP%\agy_phase3_probe_<id>`（CLI 用例剥离父进程 `ANTIGRAVITY_*` 环境变量）；未打印或落盘任何令牌明文；全部 3 个 LS 探针会话与 4 个 CLI 探针会话均已删除并二次核验不存在（`HTTP 404` / `in_list_after_clean=false`），临时目录 100% 清理。
+
+### 7.1 Phase 3 实测结论总览
+
+| 编号 | 验证项 | 定性结论 | 核心观测发现 | 对 Phase 3（V2.2）的关键影响 |
+| :--- | :--- | :--- | :--- | :--- |
+| **P3-A** | `CreateConversation` `projectId` 与 `.agents/` 发现边界（`hub-2.38.0`） | **已证实（边界）** | 省略 `projectId` 时返回 `metadata.projectId: "outside-of-project"`；传入未注册临时目录 `%TEMP%\agy_phase3_probe_<id>` 虽返回 HTTP 200 并原样写入 `metadata.projectId`，但 **`hook_fired: false`** —— LS 不会把未注册路径挂载为工作区，也不会扫描其 `.agents/hooks.json`（仅扫描已注册工作区或 `~/.gemini/config/`）。 | 黑盒测试保持在 `tempfile.TemporaryDirectory()` 内直接以子进程运行 `hook_entry.py`，严禁在仓库内创建 `.agents/`。 |
+| **P3-B** | `Stop` Hook `stdin` 字段契约与 fail-open 语义（`agy.exe 1.5.25`，4 用例 / 5 轮 / 24 事件） | **已证实（PASS）** | 精确包含 **14 个 `stdin` 键**：`artifactDirectoryPath`、`continuationActive`、`conversationId`、`cwd`、`error`、`executionNum`、`fullyIdle`、`hookEventName`、`lastUserInput`、`modelName`、`rootConversationId`、`terminationReason`、`transcriptPath`、`workspacePaths`（不含 `invocationNum`/`initialNumSteps`，包含 `rootConversationId`）。**`{}` + exit 0** 与 **0 字节 stdout + exit 0** 均为 **fail-open**（`rc=0`、`status="SUCCESS"`、零 stderr）。 | 选用 **`Stop` Hook**（而非 `PostInvocation` `force_continue`）承担 Pillar 3 内层防停顿：零逐工具调用开销，支持 `rootConversationId` O(1) 豁免子会话/Swarm，并原生提供 `terminationReason` / `fullyIdle` / `error` / `executionNum`。 |
+| **P3-C** | `Stop` Hook 续推（`{"decision":"continue"}`）与 **`continuationActive=false` 平台怪癖** | **已证实（关键怪癖）** | `executionNum` 为 **0 起始**（首次 `Stop` 为 `0`，非文档示例的 `1`）。返回 `{"decision":"continue","reason":"..."}` 会注入 `SYSTEM_MESSAGE`（`source="SYSTEM"`），续跑 `PreInvocation(invocationNum=1, initialNumSteps=3)` → `PLANNER_RESPONSE` → `PostInvocation(inv=1)` → 第 2 次 `Stop`（`PostInvocation` 后 +82 ms）。但第 2 次 `Stop` 中 `executionNum` 已递增为 **`0 -> 1`**，**`continuationActive` 却仍然为 `false`**（与 `hooks.md` §6 不符；受 P3-A 边界限制 `hub-2.38.0` 一致性未实测）。 | **绝不可单独依赖 `continuationActive` 防循环**（否则将触发无限烧 Token 死循环）。强制实施多层防循环门禁：`ctx_state.json` 持久计数（无 `task_ledgers.revision` 推进时 `stall_continue_count < 2`，且 `strict=True` 写盘失败立即退回 `{}`）、独立 `executionNum < 2`（无进度）与 `executionNum < 4` 单轮硬顶、单代总上限 `<= 8`，以及 `executionNum is None and continuationActive is True` 拦截。 |
+| **P3-D** | `PreInvocation` 日志落盘时序（首轮与 `-r` 续轮） | **已证实（PASS）** | 首轮与第 2 轮（`-r <cid>`）触发 `PreInvocation(inv=0)` 时，新 `USER_INPUT` 均已落盘（`marker_in_transcript=true`），且 `stdin.lastUserInput` 同步携带剥离包装后的用户提示词。另观测到 CLI `1.5.25` 的 `stdin.transcriptPath` 指向 `transcript_full.jsonl`（区别于 `hub-2.38.0` 的 `transcript.jsonl`）。 | `detect_pending_user_turn(...)` 以磁盘 `entries` 为主、仅在严格落盘滞后条件下回退 `stdin.lastUserInput`（`entries` 为空，或 `invocationNum == 0` 且 `max_entry_step < initialNumSteps - 1` 且尾部非 `SYSTEM_MESSAGE`），避免尾窗与后台唤醒误报。 |
+| **P3-E** | `PostInvocation` `force_continue` 与 `Stop` Hook 对比 | **已证实（权衡）** | 在 `PostInvocation(inv=0)` 返回 `{"terminationBehavior":"force_continue","injectSteps":[{"systemMessage":...}]}` 可续跑 1 轮（`SYSTEM_MESSAGE`，`source="SYSTEM_SDK"`），但会抑制当轮 `Stop`（最终 `Stop` 的 `executionNum` 仍为 `0`），且无法获知 `terminationReason`、`fullyIdle`、`error`、`executionNum`。 | 进一步印证 `Stop` Hook 是更安全的防停顿挂载点：仅在执行循环真正结束时触发，并可原生否决 `USER_CANCELED`、`ERROR`、`MAX_INVOCATIONS` 与 `fullyIdle != true`。 |
+
+### 7.2 Phase 3 探针矩阵与观测摘要（`agy.exe 1.5.25`）
+
+| 用例 | 被测事件 | Hook 输出 | 实测观测结果 |
+| :--- | :--- | :--- | :--- |
+| 用例 1（`STOP_EMPTY_OBJ`） | `Stop` | `{}` + exit `0` | 正常结束（`rc=0`、`status="SUCCESS"`、零 stderr），确认 fail-open |
+| 用例 2（`STOP_EMPTY_RAW`） | `Stop` | 0 字节 stdout + exit `0` | 正常结束（`rc=0`、`status="SUCCESS"`、零 stderr），确认 fail-open |
+| 用例 3（`STOP_CONTINUE_ONCE`） | `Stop` | 第 1 次 `Stop`：`{"decision":"continue","reason":"..."}`；第 2 次 `Stop`：`{}` | 第 1 次 `Stop` 收到 `executionNum=0, continuationActive=false, terminationReason="NO_TOOL_CALL", fullyIdle=true, error=""`；注入 step 2 `SYSTEM_MESSAGE` 并续跑 `PreInvocation(inv=1, initSteps=3)` → `PLANNER_RESPONSE` → `PostInvocation(inv=1)` → 第 2 次 `Stop`（+82 ms），观测到 **`executionNum=1` 但 `continuationActive=false`** |
+| 用例 4（`POST_FORCE_CONTINUE`） | `PostInvocation` | `inv=0`：`{"terminationBehavior":"force_continue","injectSteps":[...]}` | 经 `SYSTEM_SDK` 续跑 1 轮；抑制了 `inv=0` 的 `Stop`（最终 `Stop` 中 `executionNum` 仍为 `0`），缺少 `terminationReason` / `fullyIdle` 字段 |
+| 第 2 轮续跑（`-r <cid>`） | `PreInvocation` | `{}` + exit `0` | `PreInvocation(inv=0, initSteps=3)` 已看到全部 3 行日志（含 `[2: USER_INPUT(USER_EXPLICIT, DONE)]` 落盘），`stdin.lastUserInput` 同步包含第 2 轮正文 |
+
+### 7.3 Phase 3 清理与零残留审计
+
+| 清理对象 | 数量 / 路径 | 清理验证结果 |
+| :--- | :--- | :--- |
+| 临时 LS 探针会话（P3-A） | 3 个（`<probe-p3-ls-1>` .. `<probe-p3-ls-3>`） | 全部 `DeleteConversation` 返回 HTTP 200，二次 `GetConversation` 均返回 **HTTP 404** |
+| 临时 CLI 探针会话（P3-B..E） | 4 个（`<probe-p3-cli-1>` .. `<probe-p3-cli-4>`） | 经 `agy.exe conversations clean -y` 清除（`rc=0`、`in_list_after_clean=false`），残留 CLI brain 目录已删除（`EXISTS=False`） |
+| 临时探针目录 | `%TEMP%\agy_phase3_probe_*` | 已删除（`TEMP_DIR_EXISTS=False`、`REMAINING_PROBES=0`） |
+| 工作区 `.agents` 与全局 `~/.gemini/config/` | `<workspace>/.agents`、`~/.gemini/config/` | 全程未创建 / 未修改（`WS_AGENTS=False`） |

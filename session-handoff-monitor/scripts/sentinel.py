@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Zero-token background sentinel for Antigravity session monitoring and auto-handoff (V2.1)."""
+"""Zero-token background sentinel for Antigravity session monitoring and auto-handoff (V2.2)."""
 
 from __future__ import annotations
 
@@ -34,8 +34,11 @@ from _common import (
 from lineage_db import (
     get_default_db_path,
     get_session_lineage,
+    get_task_ledger,
+    get_task_ledger_for_cid,
     inspect_lock,
     resolve_leaf_descendant,
+    resolve_root_lineage_id,
     upsert_session_lineage,
 )
 
@@ -44,6 +47,8 @@ FORCE_INJECT_COOLDOWN_SEC = 60.0
 FORCE_INJECT_CTX_JUMP = 8000
 FORCE_INJECT_MIN_DEBOUNCE_SEC = 15.0
 RPC_FAILURE_THRESHOLD = 3
+MAX_STALL_NUDGES = 3
+STALL_NUDGE_BACKOFF_SECS = (90.0, 180.0, 300.0)
 
 _IMMEDIATE_RPC_ERR_RE = re.compile(
     r"(?:\bHTTP\s+(?:Error\s+)?(?:401|403)\b|Unauthorized|Forbidden|"
@@ -88,6 +93,62 @@ def _extract_active_swarm_workers(swarm_info: dict[str, Any] | None) -> list[Any
     if workers is None:
         workers = swarm_info.get("active_workers")
     return list(workers) if isinstance(workers, list) else []
+
+
+def _read_ctx_state_safe(cid: str, brain_root: pathlib.Path) -> dict[str, Any]:
+    path = pathlib.Path(brain_root) / cid / "scratch" / "ctx_state.json"
+    try:
+        if not path.is_file():
+            return {}
+        data = json.loads(path.read_text(encoding="utf-8", errors="replace"))
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def _has_ctx_state_stop_veto(ctx_state: dict[str, Any], tr: dict[str, Any]) -> bool:
+    if not isinstance(ctx_state, dict) or not ctx_state:
+        return False
+    stop_reason = ctx_state.get("last_stop_reason")
+    stop_fully_idle = ctx_state.get("last_stop_fully_idle")
+    if stop_reason != "USER_CANCELED" and stop_fully_idle is not False:
+        return False
+    stop_step = ctx_state.get("last_stop_step")
+    if not (isinstance(stop_step, int) and not isinstance(stop_step, bool)):
+        return False
+    last_step = int(tr.get("last_step") if tr.get("last_step") is not None else -1)
+    last_human_step = int(
+        tr.get("last_human_user_step") if tr.get("last_human_user_step") is not None else -1
+    )
+    return stop_step >= (last_step - 1) and last_human_step <= stop_step
+
+
+def _load_slot_task_ledger(
+    slot: dict[str, Any],
+    cid: str,
+    db_path: pathlib.Path | None,
+) -> tuple[str, dict[str, Any] | None]:
+    slot_root = str(slot.get("root_lineage_id") or "").strip()
+    ledger: dict[str, Any] | None = None
+    if slot_root:
+        try:
+            ledger = get_task_ledger(slot_root, db_path=db_path)
+        except Exception:
+            ledger = None
+    if ledger is None:
+        try:
+            ledger = get_task_ledger_for_cid(cid, db_path=db_path)
+        except Exception:
+            ledger = None
+    if ledger is not None and ledger.get("root_lineage_id"):
+        return str(ledger["root_lineage_id"]), ledger
+    if slot_root:
+        return slot_root, None
+    try:
+        resolved = resolve_root_lineage_id(cid, db_path=db_path)
+        return (resolved or cid), None
+    except Exception:
+        return cid, None
 
 
 def _migrate_slot_history_to_lineage(
@@ -169,6 +230,10 @@ def _apply_slot_adoption(
     slot["last_force_inject_ctx"] = 0
     slot["consecutive_error_nudges"] = 0
     slot["last_nudged_step"] = None
+    slot["consecutive_stall_nudges"] = 0
+    slot["last_stall_nudge_step"] = None
+    slot["last_stall_nudge_at"] = None
+    slot["last_stall_nudge_rev"] = None
     if migrated:
         slot.pop("history", None)
 
@@ -618,6 +683,125 @@ def inspect_all(
                     "recovered_since_last_nudge": recovered,
                     "delivery_mode": slot.get("delivery_mode"),
                 })
+            continue
+
+        # Phase 3 Pillar 3: Outer anti-stall detection for idle autonomous task ledgers
+        if run_state == "RUN_STATE_IDLE" and not tr["has_terminal_error"] and tr["ctx"] < threshold:
+            if lock_state in ("committed", "revisited"):
+                continue
+            if (brain_root / cid / "scratch" / "handed_off.lock").is_file():
+                continue
+
+            root_id, ledger = _load_slot_task_ledger(slot, cid, db_path)
+            if ledger is None:
+                continue
+
+            summary = ledger.get("summary") if isinstance(ledger.get("summary"), dict) else {}
+            ledger_mode = str(ledger.get("execution_mode") or "")
+            ledger_rev = int(ledger.get("revision") or 0)
+            unfinished_count = int(summary.get("unfinished_count") or 0)
+            actionable_count = int(summary.get("actionable_count") or 0)
+            slot_snap["ledger_mode"] = ledger_mode
+            slot_snap["ledger_revision"] = ledger_rev
+            slot_snap["ledger_unfinished"] = unfinished_count
+
+            if ledger_mode != "autonomous" or actionable_count <= 0:
+                continue
+
+            # P0/P1 safety vetoes: user cancel, pending background task, plan mode, ask_question, ctx_state stop flags
+            if tr.get("last_canceled") is True:
+                continue
+            if tr.get("has_pending_background_task") is True:
+                continue
+            if tr.get("in_plan_mode") is True:
+                continue
+            if tr.get("last_planner_called_ask_question") is True:
+                continue
+            ctx_state = _read_ctx_state_safe(cid, brain_root)
+            if _has_ctx_state_stop_veto(ctx_state, tr):
+                continue
+
+            # Fast disk Swarm check before backoff/RPC
+            swarm_fast = inspect_swarm_and_subagents(cid, brain_root, check_subagent_rpc=False)
+            active_workers_fast = _extract_active_swarm_workers(swarm_fast)
+            if active_workers_fast:
+                slot_snap["active_swarm_workers"] = active_workers_fast
+                continue
+
+            # Auto-reset & backoff (90s -> 180s -> 300s, cap 3; never reset by stall nudges)
+            stored_stall_nudges = int(slot.get("consecutive_stall_nudges") or 0)
+            last_nudge_step = slot.get("last_stall_nudge_step")
+            last_nudge_rev = slot.get("last_stall_nudge_rev")
+            last_nudge_ts = parse_iso_ts(slot.get("last_stall_nudge_at"))
+            last_human_step = int(
+                tr.get("last_human_user_step") if tr.get("last_human_user_step") is not None else -1
+            )
+            recovered = bool(
+                stored_stall_nudges > 0
+                and (
+                    (last_nudge_rev is not None and ledger_rev > int(last_nudge_rev))
+                    or (last_nudge_step is not None and last_human_step > int(last_nudge_step))
+                )
+            )
+            effective_nudges = 0 if recovered else stored_stall_nudges
+            if effective_nudges >= MAX_STALL_NUDGES:
+                continue
+
+            stall_backoff = STALL_NUDGE_BACKOFF_SECS[
+                min(effective_nudges, len(STALL_NUDGE_BACKOFF_SECS) - 1)
+            ]
+            activity_ts_candidates = [
+                t
+                for t in (parse_iso_ts(tr.get("last_time")), parse_iso_ts(update_time))
+                if t is not None
+            ]
+            if effective_nudges > 0 and last_nudge_ts is not None:
+                activity_ts_candidates.append(last_nudge_ts)
+            if not activity_ts_candidates:
+                continue
+            if (
+                effective_nudges > 0
+                and last_nudge_step is not None
+                and tr["last_step"] == last_nudge_step
+                and last_nudge_ts is None
+            ):
+                continue
+
+            idle_age = now_ts - max(activity_ts_candidates)
+            if idle_age < stall_backoff:
+                continue
+
+            # Final RPC subagent guard (invoked only once cheap checks + backoff pass)
+            swarm_full = inspect_swarm_and_subagents(cid, brain_root, check_subagent_rpc=True)
+            if not swarm_full.get("safe_to_handoff", True):
+                active_workers_full = _extract_active_swarm_workers(swarm_full)
+                if active_workers_full:
+                    slot_snap["active_swarm_workers"] = active_workers_full
+                continue
+
+            active_item = (
+                summary.get("active_item") if isinstance(summary.get("active_item"), dict) else None
+            )
+            events.append({
+                "event": "TASK_STALLED_IDLE",
+                "slot": name,
+                "cid": cid,
+                "root_lineage_id": root_id,
+                "ledger_revision": ledger_rev,
+                "unfinished_count": unfinished_count,
+                "actionable_count": actionable_count,
+                "active_item_id": active_item.get("id") if active_item else None,
+                "active_item_title": active_item.get("title") if active_item else None,
+                "idle_sec": int(idle_age),
+                "backoff_sec": int(stall_backoff),
+                "stall_nudges": effective_nudges,
+                "next_attempt": effective_nudges + 1,
+                "max_attempts": MAX_STALL_NUDGES,
+                "recovered_since_last_nudge": recovered,
+                "last_step": tr["last_step"],
+                "ctx": tr["ctx"],
+                "delivery_mode": slot.get("delivery_mode"),
+            })
 
     # P0-3: Apply --auto-adopt via short locked critical section so concurrent edits are never clobbered
     if auto_adopt and pending_adoptions:
@@ -669,7 +853,7 @@ def append_log(log_path: pathlib.Path, record: dict[str, Any]) -> None:
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description="Zero-token sentinel for Antigravity sessions (V2.1).")
+    ap = argparse.ArgumentParser(description="Zero-token sentinel for Antigravity sessions (V2.2).")
     ap.add_argument("--state", required=True, help="Path to monitor-state.json")
     ap.add_argument("--interval", type=float, default=30.0, help="Polling interval in seconds")
     ap.add_argument("--heartbeat", type=float, default=10800.0, help="Heartbeat exit interval in seconds (0 disables)")

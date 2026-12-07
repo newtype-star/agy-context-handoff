@@ -6,25 +6,34 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE)
 [![Python 3.10+ Stdlib Only](https://img.shields.io/badge/Python-3.10%2B%20Stdlib%20Only-green.svg)](#quick-install)
 
-> Dual-layer context lifecycle management, transactional zero-focus-steal session rollover, and on-demand multi-generation transcript search for **Google Antigravity** — pure Python 3 standard library, zero external dependencies.
+> Dual-layer context lifecycle management, cross-generation Task Ledgers, bounded anti-stall supervision, breakpoint idempotency, transactional zero-focus-steal session rollover, and on-demand multi-generation transcript search for **Google Antigravity** — pure Python 3 standard library, zero external dependencies.
 
-Keep long-running **Google Antigravity** coding and research sessions reliable across multiple context windows without breaking Prompt Cache or stealing mouse/keyboard focus: **an inner semantic-breakpoint plugin (`agy-context-handoff` C-Lite) + an outer zero-token sentinel (`session-handoff-monitor` V2.1) + a shared SQLite WAL 3-phase CAS lease lock + on-demand cross-generation transcript search**.
+Keep long-running **Google Antigravity** coding and research sessions reliable across multiple context windows without breaking Prompt Cache, losing unanswered user turns, stalling mid-task, repeating side effects, or stealing mouse/keyboard focus: **an inner 3-event fail-open plugin (`agy-context-handoff` C-Lite V2.2) + an outer zero-token sentinel (`session-handoff-monitor` V2.2) + a shared SQLite WAL lineage, Task Ledger & 3-phase CAS lease store + on-demand cross-generation transcript search**.
 
 ---
 
 ## Core Features
 
-- **2-Event Fail-Open Inner Plugin (`agy-context-handoff`)**:
-  - Registers only `PreInvocation` and `PostInvocation` (zero `PreToolUse`, zero `SessionStart` — avoiding Antigravity's `{}` fail-closed denial behavior);
-  - Short-circuits subagents / Swarm workers (`rootConversationId != conversationId`), monitor sessions (`monitor_role.flag`), and small `< 200 KB` transcripts with minimal overhead;
+- **3-Event Fail-Open Inner Plugin (`agy-context-handoff` V2.2)**:
+  - Registers only `PreInvocation`, `PostInvocation`, and `Stop` (zero `PreToolUse`, zero `PostToolUse`, zero `SessionStart` — avoiding Antigravity's `PreToolUse` `{}` fail-closed denial behavior);
+  - Short-circuits subagents / Swarm workers (`rootConversationId != conversationId`), monitor sessions (`monitor_role.flag`), and small `< 200 KB` transcripts with minimal overhead; on non-ledger sessions, `Stop` exits immediately with **zero DB auto-creation** and **zero `ctx_state.json` writes**;
   - Bounded discrete budget reminders (at most twice per generation: T1 soft recommendation, T2 mandatory wrap-up), cleanly separating active Swarm / Orchestrator read-only plan-turn (`in_plan_mode`) convergence alerts from formal rollover commands.
-- **Zero-Focus-Steal Transactional Rollover (`agy_new_context.py`)**:
-  - Invoked by the agent via `run_command` against the local `ConversationService` HTTP API to preserve model identity, rotate pins, and spawn the continuation session — no physical mouse/keyboard automation, works while the screen is locked;
-  - Archives the 6-section handoff document (supporting both English and Chinese section headings), injects unified `handoff_schema: "2.1"` YAML metadata + full ancestor chain, and appends a capped (<= 4,000 chars) structured runtime anchor block preserving Gen-0 constraints and recent directives;
-  - After commit, `PostInvocation` terminates the old loop cleanly and renders a clickable jump card `[Title](conversation://<new_cid>)` via `metadata.user_markdown` (never `errorMessage`). Human revisits to old sessions automatically mark the lock `revisited`, unlock read-only Q&A, and block accidental branching unless `--allow-branch` is passed.
-- **3-Phase CAS Lease Lock & Zero-Token Outer Fallback (`session-handoff-monitor` V2.1)**:
-  - Both layers share `~/.gemini/config/plugin-data/agy-context-handoff/lineage.sqlite` (SQLite WAL + `BEGIN IMMEDIATE` CAS: `preparing (60s + PID)` -> `created` -> `committed`) to eliminate duplicate windows and crash re-spawns;
-  - Polls every 30 s with zero token usage: detects inner commits via `SLOT_ADOPT` transitive catch-up, backs off while inner locks are active, and steps in automatically for Terminal Sandbox blocks, stalled sessions, transient HTTP 429 retries, or weekly hard-quota alerts.
+- **Unanswered User Question & Latest-Turn Intent Continuity (V2.2 Pillar 1)**:
+  - When T1/T2 fires while a human question, stop/correction directive, or unacted latest turn has not been answered, `PreInvocation` injects an **Answer-First / Question-Preservation** notice;
+  - During rollover (both `agy_new_context.py` and `handoff_helper.py build-prompt`), `detect_pending_user_turn(...)` ignores rollover housekeeping turns and hoists `[P0 UNANSWERED USER MESSAGE — ADDRESS FIRST]` (`<= 1,100` chars with 35%/65% head+tail overflow capping) **above `opening_prompt`** so the continuation session addresses it first.
+- **Externalized Machine-Readable Task Ledger & DoD (V2.2 Pillar 2)**:
+  - Persists structured `goal`, `execution_mode` (`autonomous | awaiting_user | paused | completed`), monotonic `revision` (optimistic CAS via `--expected-revision`, no-op protected), `items`, `acceptance_criteria`, `idempotency_checks`, `breakpoint`, and `stall_state` in `task_ledgers` inside `lineage.sqlite`, mirrored atomically to `<handoffs_dir>/<root_lineage_id>/task_ledger.json` via `.task_ledger.json.lock`;
+  - Managed uniformly by inner `scripts/task_ledger.py` and outer `handoff_helper.py ledger` (`init`, `update`, `show`, `verify`, `reset-stall`);
+  - Enforces a **completion gate** (rejects `--mode completed` while non-skipped items remain unfinished unless `--force-complete` is passed) and **authoritative `execution_mode` contract reconciliation** so custom handoff prose cannot accidentally stall `autonomous` work or override `awaiting_user` / `paused`.
+- **Dual-Layer Bounded Anti-Stall Supervision (V2.2 Pillar 3)**:
+  - **Inner `Stop` Hook**: 7-gate fail-open guard resumes premature stops on active `autonomous` ledgers while enforcing multi-layer loop caps that survive the empirically discovered `continuationActive=false` quirk (`<= 2` continues without `revision` advancing with `strict=True` atomic `ctx_state.json` writes, `executionNum < 4` intra-turn ceiling, `<= 8` per generation);
+  - **Outer `sentinel.py` `TASK_STALLED_IDLE`**: emits bounded stall recovery events (`90s -> 180s -> 300s` backoff, max 3 attempts, auto-resetting on `ledger.revision` progress or new human `USER_INPUT`, never on `[stall-nudge:...]`) paired with `handoff_helper.py prepare-stall-nudge`;
+  - Both layers enforce strict safety vetoes for `USER_CANCELED`, pending background `run_command`/`schedule` waits (`fullyIdle != true` / `has_pending_background_task`), manual `/handoff`, `ask_question`, Orchestrator `in_plan_mode`, active Swarm/subagents, terminal/quota errors, and active handoff locks.
+- **Breakpoint Idempotency & Step-0 Pre-Mutation Verification (V2.2 Pillar 4)**:
+  - Captures a strictly read-only, UTF-8/CJK-safe git workspace fingerprint (`GIT_OPTIONAL_LOCKS=0`, `-c core.quotePath=false`, `cwd_basename` only, `<= 10` dirty paths + `dirty_count`, zero secrets/full user paths) across rollovers (cross-project CWD-safe in `build-prompt`), injects a shell-portable `[Step-0 Pre-Mutation Verification]` command (`task_ledger.py verify --root-lineage-id "<root_lineage_id>"`), and renders a priority-budgeted `<= 4,000`-char `RUNTIME_ANCHOR` with zero Gen-2->Gen-3 directive leakage.
+- **Zero-Focus-Steal Transactional Rollover & 3-Phase CAS Lease Lock**:
+  - `agy_new_context.py` uses the local `ConversationService` HTTP API via `run_command` to preserve model identity, rotate pins, archive 6-section handoff docs (`handoff_schema: "2.1"` + ancestors), and spawn continuations while the screen is locked; `PostInvocation` terminates the old loop and renders `[Title](conversation://<new_cid>)` via `metadata.user_markdown` (never `errorMessage`);
+  - Shared `lineage.sqlite` (`preparing (60s + PID)` -> `created` -> `committed`) coordinates inner and outer layers via `SLOT_ADOPT` transitive catch-up, lock backoff, 429 retry vs. weekly hard-quota separation, and revisit/branch protection.
 - **On-Demand Cross-Generation Transcript Search (`search_lineage.py`)**:
   - Zero daemon processes: streams merged `transcript_full.jsonl` files across all ancestor generations (supports regex, short CJK queries, and exact `[start, end]` step-range reads with character budget caps; never touches non-line-aligned `chunks/*.jsonl`).
 - **English-by-Default with Optional Simplified Chinese (`zh-CN`)**:
@@ -37,28 +46,31 @@ Keep long-running **Google Antigravity** coding and research sessions reliable a
 
 ```mermaid
 flowchart TB
-    subgraph Inner["Inner Layer · agy-context-handoff Plugin (Proactive Breakpoint Rollover)"]
-        H1["PreInvocation Hook: Exemptions + T1/T2 Reminders + Revisit Routing"]
-        CLI["agy_new_context.py: Pre-Flight Gates -> 6-Section Check -> CreateConversation -> Pin Swap"]
-        H2["PostInvocation Hook: Detect handed_off.lock -> Terminate Old Loop + Render Jump Card"]
+    subgraph Inner["Inner Layer · agy-context-handoff Plugin V2.2"]
+        H1["PreInvocation Hook: Exemptions + T1/T2 + Answer-First + Revisit Routing"]
+        CLI["agy_new_context.py & task_ledger.py: Gates -> P0/Contract/Breakpoint -> CreateConversation"]
+        H2["PostInvocation Hook: handed_off.lock -> Terminate Loop + Jump Card"]
+        H3["Stop Hook: 7-Gate Bounded Anti-Stall + USER_CANCELED / Background Veto"]
         H1 --> CLI --> H2
+        H2 --> H3
     end
 
     subgraph Shared["Shared State Bus (Stdlib SQLite WAL)"]
-        DB["lineage.sqlite: Multi-Gen Lineage Ledger + 3-Phase CAS Lease Lock"]
-        DOC["handoffs/root/genN.md: YAML 2.1 + Ancestors + Structured Gen-0 Anchors"]
+        DB["lineage.sqlite: lineage + handoff_locks CAS + task_ledgers"]
+        DOC["handoffs/root/: genN.md + task_ledger.json + <=4000-char RUNTIME_ANCHOR"]
         SRCH["search_lineage.py: On-Demand Streaming Search Across Ancestor transcript_full.jsonl"]
         DOC --> SRCH
     end
 
-    subgraph Outer["Outer Layer · session-handoff-monitor V2.1 (Zero-Token Fallback)"]
-        SENT["sentinel.py: 30s Poller · Lock Backoff · Fallback Trigger · Force-Inject"]
+    subgraph Outer["Outer Layer · session-handoff-monitor V2.2 (Zero-Token)"]
+        SENT["sentinel.py: 30s Poller · Lock Backoff · 450k/512k Fallback · TASK_STALLED_IDLE"]
         ADOPT["SLOT_ADOPT: Transitive Catch-Up to Latest Leaf Generation"]
-        HELP["handoff_helper.py: Fallback /handoff · 429/Quota Handling · Monitor Self-Handoff"]
+        HELP["handoff_helper.py: prepare-handoff · prepare-stall-nudge · ledger · build-prompt · spawn"]
         SENT --> ADOPT --> HELP
     end
 
     CLI <--> DB
+    H3 <--> DB
     CLI --> DOC
     DB <--> SENT
     DB --> ADOPT
@@ -138,7 +150,7 @@ No restart is required. Toggle the plugin live via `customization://agy-context-
 
 ### 2. Install the Outer Zero-Token Monitor Skill `session-handoff-monitor` (Optional Fallback)
 
-For unattended overnight supervision, multi-session tracking, HTTP 429 recovery, and 450k/512k fallback:
+For unattended overnight supervision, multi-session tracking, `TASK_STALLED_IDLE` recovery, HTTP 429 recovery, and 450k/512k fallback:
 
 **Windows (PowerShell):**
 ```powershell
@@ -154,6 +166,27 @@ cp -R ./session-handoff-monitor ~/.gemini/config/skills/session-handoff-monitor
 ---
 
 ## Common CLI Examples
+
+### Cross-Generation Task Ledger & Read-Only Step-0 Verification
+
+```bash
+# Initialize a Task Ledger for the current conversation lineage
+python -X utf8 ~/.gemini/config/plugins/agy-context-handoff/scripts/task_ledger.py init \
+  --goal "Complete migration" --mode autonomous \
+  --item "T1:Implement core" --item "T2:Run tests" --capture-breakpoint
+
+# Update item progress with optimistic CAS revision check
+python -X utf8 ~/.gemini/config/plugins/agy-context-handoff/scripts/task_ledger.py update \
+  --expected-revision 1 --set-status T1=done --evidence "T1=all tests passed"
+
+# Run read-only Step-0 workspace/git drift & idempotency verification after rollover
+python -X utf8 ~/.gemini/config/plugins/agy-context-handoff/scripts/task_ledger.py verify \
+  --root-lineage-id "<root_lineage_id>"
+
+# Manage the exact same ledger from the outer monitor CLI by slot
+python -X utf8 ~/.gemini/config/skills/session-handoff-monitor/scripts/handoff_helper.py ledger show \
+  --state "<monitor-state.json>" --slot "<slot_name>" --format markdown
+```
 
 ### Cross-Generation Transcript Search & Exact Step Read
 
@@ -184,42 +217,45 @@ python -X utf8 ~/.gemini/config/plugins/agy-context-handoff/scripts/agy_new_cont
 .
 ├── README.md                          # English overview (default)
 ├── README.zh-CN.md                    # Simplified Chinese overview
-├── agy-context-handoff/               # Inner C-Lite plugin (copy to ~/.gemini/config/plugins/)
+├── agy-context-handoff/               # Inner C-Lite V2.2 plugin (copy to ~/.gemini/config/plugins/)
 │   ├── plugin.json                    # Official whitelist plugin manifest
-│   ├── hooks.json                     # 2-event hook config (PreInvocation + PostInvocation only)
+│   ├── hooks.json                     # 3-event hook config (PreInvocation + PostInvocation + Stop only)
 │   ├── README.md / README.zh-CN.md    # Plugin documentation (English default + zh-CN)
-│   ├── hooks/hook_entry.py            # Fail-open budget notice, jump card & revisit router
+│   ├── hooks/hook_entry.py            # Fail-open budget notice, Answer-First, jump card, revisit & Stop guard
 │   ├── scripts/
 │   │   ├── _common.py                 # Shared core (SHA-256 identical with outer skill)
-│   │   ├── lineage_db.py              # SQLite WAL lineage ledger & 3-phase CAS lease lock
+│   │   ├── lineage_db.py              # SQLite WAL lineage, task_ledgers & 3-phase CAS lease lock
 │   │   ├── agy_new_context.py         # Transactional inner rollover CLI
+│   │   ├── task_ledger.py             # Cross-generation Task Ledger & read-only Step-0 verify CLI
 │   │   └── search_lineage.py          # Cross-generation transcript search & step-range reader
 │   └── skills/context-handoff/SKILL.md
-├── session-handoff-monitor/           # Outer V2.1 zero-token monitor skill (copy to ~/.gemini/config/skills/)
+├── session-handoff-monitor/           # Outer V2.2 zero-token monitor skill (copy to ~/.gemini/config/skills/)
 │   ├── SKILL.md
 │   ├── config/models.json             # Extensible UI label <-> API model ID catalog
 │   └── scripts/
 │       ├── _common.py
 │       ├── lineage_db.py
-│       ├── sentinel.py                # Zero-token background polling sentinel
-│       └── handoff_helper.py          # State, template rendering, anchors, adopt & spawn CLI
+│       ├── sentinel.py                # Zero-token background polling sentinel + TASK_STALLED_IDLE
+│       └── handoff_helper.py          # State, templates, stall-nudge, ledger, anchors, adopt & spawn CLI
 ├── docs/
-│   ├── phase0_verification_report.md        # Empirical Antigravity runtime boundary report (EN)
-│   └── phase0_verification_report.zh-CN.md  # Empirical Antigravity runtime boundary report (zh-CN)
+│   ├── phase0_verification_report.md        # Phase 0 + Phase 3 empirical boundary report (EN)
+│   └── phase0_verification_report.zh-CN.md  # Phase 0 + Phase 3 empirical boundary report (zh-CN)
 ├── tests/
 │   ├── test_phase1_suite.py           # Phase 1 isolated outer & shared-core test suite
-│   └── test_phase2_suite.py           # Phase 2 isolated plugin, hook, search & hygiene test suite
-└── .github/workflows/ci.yml           # Ubuntu + Windows GitHub Actions CI
+│   ├── test_phase2_suite.py           # Phase 2 isolated plugin, hook, search & hygiene test suite
+│   └── test_phase3_suite.py           # Phase 3 isolated intent, ledger, anti-stall & breakpoint suite
+└── .github/workflows/ci.yml           # Ubuntu + Windows GitHub Actions CI (Phases 1, 2 & 3)
 ```
 
 ---
 
 ## Known Platform Boundaries & Maintenance Notes
 
-1. **Hook Cold-Start Overhead**: On Windows, `PreInvocation` + `PostInvocation` spawn two synchronous Python processes per model turn (~160–300 ms combined).
-2. **Orchestrator Continuation Granularity**: API `CreateConversation` preserves `gemini-pro-orchestrator*` model IDs (no downgrade to `flash`), but exposes no `mode` parameter; newly spawned sessions start outside UI Plan mode. Toggle Plan mode manually in the UI if two-phase approval is required.
-3. **Terminal Sandbox Graceful Degradation**: If Terminal Sandbox deterministically blocks local loopback HTTP, `agy_new_context.py` records `sandbox_blocked=true` and exits cleanly (`rc=0`) so the outer monitor takes over (never requests `BypassSandbox`).
-4. **Shared Core Sync**: `config/models.json`, `scripts/_common.py`, and `scripts/lineage_db.py` must remain 100% byte-identical between `agy-context-handoff/` and `session-handoff-monitor/` (enforced via SHA-256 checks in `test_phase2_suite.py`).
+1. **Hook Cold-Start Overhead**: On Windows, `PreInvocation` + `PostInvocation` spawn two synchronous Python processes per model turn (~160–300 ms combined); `Stop` fires only once when the execution loop ends (zero per-tool-call overhead and immediate short-circuit on non-ledger sessions).
+2. **`Stop` Hook `continuationActive=false` Quirk**: Empirical probes on `agy.exe 1.5.25` confirmed `Stop` is fail-open on both `{}` and 0-byte stdout, `executionNum` is 0-indexed, and `continuationActive` stayed `false` on the 2nd `Stop` after `{"decision":"continue"}`. `hook_entry.py` enforces durable `ctx_state.json` + `executionNum` + per-generation caps instead of trusting `continuationActive` alone (see [docs/phase0_verification_report.md](./docs/phase0_verification_report.md) §7).
+3. **Orchestrator Continuation Granularity**: API `CreateConversation` preserves `gemini-pro-orchestrator*` model IDs (no downgrade to `flash`), but exposes no `mode` parameter; newly spawned sessions start outside UI Plan mode. Toggle Plan mode manually in the UI if two-phase approval is required.
+4. **Terminal Sandbox Graceful Degradation**: If Terminal Sandbox deterministically blocks local loopback HTTP, `agy_new_context.py` records `sandbox_blocked=true` and exits cleanly (`rc=0`) so the outer monitor takes over (never requests `BypassSandbox`).
+5. **Shared Core Sync**: `config/models.json`, `scripts/_common.py`, and `scripts/lineage_db.py` must remain 100% byte-identical between `agy-context-handoff/` and `session-handoff-monitor/` (enforced via SHA-256 checks in `test_phase2_suite.py`).
 
 ---
 
@@ -230,6 +266,7 @@ All tests run inside `tempfile.TemporaryDirectory()` against an in-process Mock 
 ```bash
 PYTHONDONTWRITEBYTECODE=1 python -X utf8 -B -W error::ResourceWarning tests/test_phase1_suite.py
 PYTHONDONTWRITEBYTECODE=1 python -X utf8 -B -W error::ResourceWarning tests/test_phase2_suite.py
+PYTHONDONTWRITEBYTECODE=1 python -X utf8 -B -W error::ResourceWarning tests/test_phase3_suite.py
 ```
 
 To also run optional read-only smoke checks against a local session transcript, set `AGY_SMOKE_TEST_CID=<conversation_id>`.

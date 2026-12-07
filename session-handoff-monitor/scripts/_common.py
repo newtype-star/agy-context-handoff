@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Shared core utilities, model resolution, transcript caching, and handoff helpers (V2.1).
+"""Shared core utilities, model resolution, transcript caching, and handoff helpers (V2.2).
 
 Pure Python 3 standard library implementation (zero third-party dependencies).
 """
@@ -12,6 +12,7 @@ import json
 import os
 import pathlib
 import re
+import subprocess
 import time
 import urllib.error
 import urllib.parse
@@ -265,6 +266,9 @@ _EMBEDDED_GEN0_RE = re.compile(
     r"###\s*Gen-0[^\n]*\r?\n(.*?)(?=\r?\n###\s|\r?\n" + re.escape(RUNTIME_ANCHOR_END) + r"|$)",
     re.DOTALL,
 )
+P0_UNANSWERED_HEADER_EN = "[P0 UNANSWERED USER MESSAGE — ADDRESS FIRST]"
+P0_UNANSWERED_HEADER_ZH = "[P0 待优先响应的用户最新消息 — 请最先处理]"
+
 _HANDOFF_LEADING_RE = re.compile(r"^/handoff(?:\s|$)", re.IGNORECASE)
 _CONTROL_SLASH_RE = re.compile(r"^/(?:handoff|compact|clear|new|btw)(?:\s|$)", re.IGNORECASE)
 _MONITOR_NUDGE_MARKERS = (
@@ -272,8 +276,75 @@ _MONITOR_NUDGE_MARKERS = (
     "[Session Monitor Notice]",
     "[Delegated Session Monitor Notice]",
     "[handoff-req:",
+    "[stall-nudge:",
+    "[Session Monitor · Task Stall Recovery]",
+    "[会话监控 · 任务停顿恢复]",
     "你上一步因 API/网络报错中断",
     "Your previous step was interrupted by an API/network error",
+)
+
+# Tightened interrogative detector: matches explicit ?/？, Chinese sentence-final 吗/呢/么
+# or clause-starting interrogatives, and English interrogatives ONLY at sentence/clause starts
+# (never matches mid-sentence relative clauses like "handle cases where which file changes").
+_QUESTION_INTENT_RE = re.compile(
+    r"[?？](?:\s*[\"'”’\)）\]】]*)?\s*$|"
+    r"[?？]\s+\S|"
+    r"(?:^|[\n。！？!；;])\s*(?:请问|为什么|为何|怎么回事|怎么看|怎么样|是不是|能不能|可不可以|有没有|是否需要|能否|可否|解释一下|说明一下|确认一下)|"
+    r"(?:吗|呢|么)[。！!\s]*$|"
+    r"(?:^|[\n.!?])\s*(?:why|how|what|which|when|where|who|can\s+you|could\s+you|would\s+you|"
+    r"should\s+we|is\s+it|is\s+there|are\s+there|does\s+it|do\s+we|please\s+(?:explain|clarify|confirm\s+whether|check\s+whether))\b",
+    re.IGNORECASE,
+)
+
+# Tightened stop/correction detector: anchored to sentence/clause starts and explicit imperatives
+# (never matches prose discussing "Stop hook", "swarm_wait", or declarative "use X instead of Y").
+_CORRECTION_OR_STOP_RE = re.compile(
+    r"(?:^|[\n，,。！？!；;\s])(?:先停(?:一下)?|暂停(?:一下)?|停一下|等等|等一下|先别(?:做|改|继续|动手|跑|提交|推送)?|"
+    r"别继续|别改|先回答|先解释|先说明|先确认|打住|撤回|取消刚才|换个方案|搞错了|不对(?:，|,|！|!|。|\s|$))|"
+    r"(?:^|[\n.!?;,]\s*)(?:stop(?:\s+(?:now|here|doing|everything|right\s+now|please|that))?(?=$|[\n.!?,;])|"
+    r"pause(?:\s+(?:now|here|everything|please))?(?=$|[\n.!?,;])|"
+    r"wait(?:\s+(?:a\s+(?:sec|second|moment|minute)|please))?(?=$|[\n.!?,;])|"
+    r"hold\s+(?:on|up)\b|scratch\s+that\b|cancel\s+that\b|abort(?:\s+now)?(?=$|[\n.!?,;])|"
+    r"change\s+of\s+plan\b|actually\s*,|answer\s+first\b|"
+    r"before\s+you\s+(?:continue|proceed|edit|modify|run|push|commit)\b)",
+    re.IGNORECASE,
+)
+
+# Rollover / handoff housekeeping tools (includes task_ledger.py updates and timer cancellation)
+_ROLLOVER_TOOL_HINT_RE = re.compile(
+    r"agy_new_context\.py|handoff_helper\.py|task_ledger\.py|[/\\]gen\d+\.md\b|handoff[^\s/\\]*\.md\b",
+    re.IGNORECASE,
+)
+_ROLLOVER_DOC_PATH_RE = re.compile(
+    r"(?:^|[/\\])(?:gen\d+\.md|[^/\\]*handoff[^/\\]*\.md)$",
+    re.IGNORECASE,
+)
+_CHILD_PROMPT_PREFIX_RE = re.compile(
+    r"^(?:\[(?:swarm|subagent)\b|<swarm_worker>|You\s+have\s+just\s+started\.\s+Your\s+assignment\b)",
+    re.IGNORECASE,
+)
+_BG_TASK_ID_RE = re.compile(
+    r"\b(?:task[_\s]?id|id)\b[\"'`\s:=]+([A-Za-z0-9_-]{4,})",
+    re.IGNORECASE,
+)
+_BG_RUNNING_MARKERS = (
+    "running in the background",
+    "background task",
+    "taskid",
+    "still running",
+    "started in background",
+    "backgrounded",
+)
+_BG_COMPLETION_SIGNALS = (
+    "background task",
+    "command exited",
+    "exited with code",
+    "timer",
+    "cron",
+    "schedule",
+    "completed",
+    "finished",
+    "terminated",
 )
 _CONSTRAINT_KEYWORD_RE = re.compile(
     r"不要|严禁|禁止|只读|必须|保留|不得|切勿|不能|勿|严防|红线|约束|边界|"
@@ -1661,6 +1732,114 @@ def _is_handoff_trigger_entry(
     return bool(_HANDOFF_LEADING_RE.match(body))
 
 
+def is_handoff_only_reply(entry: dict[str, Any] | None) -> bool:
+    """Return True ONLY when a PLANNER_RESPONSE is a handoff-output reply.
+
+    Matches standalone HANDOFF_PROMPT_BEGIN block or looks_like_handoff_reply(content)[0].
+    Deliberately does NOT match bare mentions of 'agy_new_context.py' in prose so normal Q&A
+    discussing the rollover CLI is never misclassified as unanswered or as a completed handoff.
+    """
+    if not isinstance(entry, dict) or entry.get("type") != "PLANNER_RESPONSE":
+        return False
+    content = str(entry.get("content") or "")
+    if not content.strip():
+        return False
+    if _OPENING_PROMPT_BLOCK_RE.search(content):
+        return True
+    looks_handoff, _ = looks_like_handoff_reply(content)
+    return bool(looks_handoff)
+
+
+def is_rollover_only_tool_turn(entry: dict[str, Any] | None) -> bool:
+    """Return True when entry is a PLANNER_RESPONSE with non-empty tool_calls where EVERY tool call
+    is rollover housekeeping:
+      - run_command matching _ROLLOVER_TOOL_HINT_RE (agy_new_context.py / handoff_helper.py / task_ledger.py)
+      - write_file / edit_file targeting gen<N>.md or *handoff*.md
+      - manage_task with Action == 'kill' (canceling schedule timers at T2 wrap-up)
+    """
+    if not isinstance(entry, dict) or entry.get("type") != "PLANNER_RESPONSE":
+        return False
+    tool_calls = entry.get("tool_calls")
+    if not isinstance(tool_calls, list) or not tool_calls:
+        return False
+    for tc in tool_calls:
+        if not isinstance(tc, dict):
+            return False
+        name = str(tc.get("name") or "").strip()
+        args = tc.get("args") if isinstance(tc.get("args"), dict) else {}
+        if name == "run_command":
+            cmd = str(
+                args.get("CommandLine")
+                or args.get("command")
+                or args.get("cmd")
+                or ""
+            )
+            if not cmd or not _ROLLOVER_TOOL_HINT_RE.search(cmd):
+                return False
+        elif name in ("write_file", "edit_file", "replace_file_content", "multi_replace_file_content"):
+            path_str = str(
+                args.get("Path")
+                or args.get("path")
+                or args.get("TargetFile")
+                or ""
+            ).strip()
+            if not path_str or not (
+                _ROLLOVER_DOC_PATH_RE.search(path_str) or _ROLLOVER_TOOL_HINT_RE.search(path_str)
+            ):
+                return False
+        elif name == "manage_task":
+            action = str(args.get("Action") or args.get("action") or "").strip().lower()
+            if action != "kill":
+                return False
+        else:
+            return False
+    return True
+
+
+def is_genuine_human_user_input(entry: dict[str, Any] | None) -> bool:
+    """Return True iff entry is a genuine human USER_INPUT (not SYSTEM, not monitor nudge,
+    not Gen-2+ continuation prompt with RUNTIME_ANCHOR_BEGIN, not /handoff or control slash command,
+    not [swarm]/[subagent] child prompt).
+    """
+    if not isinstance(entry, dict) or entry.get("type") != "USER_INPUT":
+        return False
+    src_u = str(entry.get("source") or "").strip().upper()
+    if src_u and src_u not in ("USER_EXPLICIT", "USER"):
+        return False
+    raw_content = str(entry.get("content") or "")
+    if not raw_content.strip():
+        return False
+    if any(marker in raw_content for marker in _MONITOR_NUDGE_MARKERS):
+        return False
+    if RUNTIME_ANCHOR_BEGIN in raw_content:
+        return False
+    if _CHILD_PROMPT_PREFIX_RE.match(raw_content.lstrip()):
+        return False
+    cleaned = _strip_user_request_wrapper(raw_content).strip()
+    if not cleaned:
+        return False
+    if _CONTROL_SLASH_RE.match(cleaned):
+        return False
+    if _CHILD_PROMPT_PREFIX_RE.match(cleaned):
+        return False
+    return True
+
+
+def last_planner_called_ask_question(entries: list[dict[str, Any]]) -> bool:
+    """Return True iff the latest PLANNER_RESPONSE called ask_question / ask_user_question."""
+    for obj in reversed(entries):
+        if isinstance(obj, dict) and obj.get("type") == "PLANNER_RESPONSE":
+            tcs = obj.get("tool_calls") or []
+            if not isinstance(tcs, list):
+                return False
+            return any(
+                isinstance(tc, dict)
+                and str(tc.get("name") or "").strip() in ("ask_question", "ask_user_question")
+                for tc in tcs
+            )
+    return False
+
+
 def _empty_transcript_stats() -> dict[str, Any]:
     return {
         "exists": False,
@@ -1682,13 +1861,18 @@ def _empty_transcript_stats() -> dict[str, Any]:
         "last_planner_error": None,
         "last_planner_time": None,
         "last_planner_content": "",
+        "last_planner_tool_calls": [],
+        "last_planner_called_ask_question": False,
         "last_handoff_step": -1,
+        "last_human_user_step": -1,
         "last_step": -1,
         "last_type": None,
         "last_status": None,
         "last_error": None,
         "last_time": None,
         "has_terminal_error": False,
+        "last_canceled": False,
+        "has_pending_background_task": False,
         "is_quota_error": False,
         "is_rate_limit": False,
     }
@@ -1726,10 +1910,141 @@ def _compute_stats_from_entries(
     stats["last_time"] = last.get("created_at")
 
     last_handoff_step = -1
-    for obj in entries:
+    last_human_user_step = -1
+    pending_bg_tasks: list[tuple[str, str]] = []
+
+    for idx, obj in enumerate(entries):
+        raw_step = obj.get("step_index")
+        step_val = raw_step if isinstance(raw_step, int) and not isinstance(raw_step, bool) else idx
         if _is_handoff_trigger_entry(obj, expected_handoff_marker=expected_handoff_marker):
             last_handoff_step = obj.get("step_index", -1)
+        if is_genuine_human_user_input(obj):
+            if step_val > last_human_user_step:
+                last_human_user_step = step_val
+
+        t = obj.get("type")
+        if t == "PLANNER_RESPONSE":
+            tool_calls = obj.get("tool_calls") or []
+            if isinstance(tool_calls, list) and tool_calls:
+                generic_steps: list[dict[str, Any]] = []
+                j = idx + 1
+                while j < len(entries) and entries[j].get("type") == "GENERIC":
+                    generic_steps.append(entries[j])
+                    j += 1
+
+                for tc_pos, tc in enumerate(tool_calls):
+                    if not isinstance(tc, dict):
+                        continue
+                    tc_name = str(tc.get("name") or "").strip()
+                    tc_args = tc.get("args") if isinstance(tc.get("args"), dict) else {}
+                    g_obj = generic_steps[tc_pos] if tc_pos < len(generic_steps) else None
+                    g_status = str(g_obj.get("status") or "").upper() if g_obj else ""
+                    g_content = str(g_obj.get("content") or "") if g_obj else ""
+                    g_step = (
+                        g_obj.get("step_index", idx + 1 + tc_pos)
+                        if g_obj is not None
+                        else (idx + 1 + tc_pos)
+                    )
+
+                    if tc_name == "schedule":
+                        if g_obj is not None and g_status != "ERROR":
+                            m_id = _BG_TASK_ID_RE.search(g_content) or _UUID_RE.search(g_content)
+                            key = (
+                                m_id.group(1)
+                                if (m_id and m_id.lastindex)
+                                else (m_id.group(0) if m_id else f"schedule_{g_step}")
+                            )
+                            pending_bg_tasks.append(("schedule", key))
+                    elif tc_name == "run_command":
+                        if g_obj is not None and g_status != "ERROR":
+                            g_low = g_content.lower()
+                            if "command exited with code" not in g_low and any(
+                                m in g_low for m in _BG_RUNNING_MARKERS
+                            ):
+                                m_id = _BG_TASK_ID_RE.search(g_content) or _UUID_RE.search(g_content)
+                                key = (
+                                    m_id.group(1)
+                                    if (m_id and m_id.lastindex)
+                                    else (m_id.group(0) if m_id else f"cmd_{g_step}")
+                                )
+                                pending_bg_tasks.append(("run_command", key))
+                    elif tc_name == "manage_task":
+                        action = str(tc_args.get("Action") or tc_args.get("action") or "").strip().lower()
+                        if action == "kill" and (g_obj is None or g_status != "ERROR"):
+                            tid = str(tc_args.get("TaskId") or tc_args.get("task_id") or "").strip()
+                            if tid:
+                                match_idx = next(
+                                    (k for k, (_, key) in enumerate(pending_bg_tasks) if key == tid),
+                                    None,
+                                )
+                                if match_idx is not None:
+                                    pending_bg_tasks.pop(match_idx)
+                                else:
+                                    syn_idx = next(
+                                        (
+                                            k
+                                            for k, (_, key) in enumerate(pending_bg_tasks)
+                                            if key.startswith(("schedule_", "cmd_"))
+                                        ),
+                                        None,
+                                    )
+                                    if syn_idx is not None:
+                                        pending_bg_tasks.pop(syn_idx)
+                            else:
+                                syn_idx = next(
+                                    (
+                                        k
+                                        for k, (_, key) in enumerate(pending_bg_tasks)
+                                        if key.startswith(("schedule_", "cmd_"))
+                                    ),
+                                    None,
+                                )
+                                if syn_idx is not None:
+                                    pending_bg_tasks.pop(syn_idx)
+                                elif pending_bg_tasks:
+                                    pending_bg_tasks.pop(0)
+        elif t == "SYSTEM_MESSAGE":
+            c = str(obj.get("content") or "")
+            c_low = c.lower()
+            if "all your background tasks have been stopped" in c_low:
+                pending_bg_tasks.clear()
+            elif pending_bg_tasks and any(sig in c_low for sig in _BG_COMPLETION_SIGNALS):
+                removed_any = False
+                kept_bg: list[tuple[str, str]] = []
+                for kind, key in pending_bg_tasks:
+                    if not key.startswith(("schedule_", "cmd_")) and key in c:
+                        removed_any = True
+                    else:
+                        kept_bg.append((kind, key))
+                pending_bg_tasks = kept_bg
+                if not removed_any and pending_bg_tasks:
+                    pop_idx: int | None = None
+                    if "exited with code" in c_low or "command exited" in c_low:
+                        pop_idx = next(
+                            (k for k, (kd, _) in enumerate(pending_bg_tasks) if kd == "run_command"),
+                            None,
+                        )
+                    elif any(tok in c_low for tok in ("timer", "cron", "schedule")):
+                        pop_idx = next(
+                            (k for k, (kd, _) in enumerate(pending_bg_tasks) if kd == "schedule"),
+                            None,
+                        )
+                    if pop_idx is None:
+                        pop_idx = next(
+                            (
+                                k
+                                for k, (_, key) in enumerate(pending_bg_tasks)
+                                if key.startswith(("schedule_", "cmd_"))
+                            ),
+                            None,
+                        )
+                    if pop_idx is None:
+                        pop_idx = 0
+                    pending_bg_tasks.pop(pop_idx)
+
     stats["last_handoff_step"] = last_handoff_step
+    stats["last_human_user_step"] = last_human_user_step
+    stats["has_pending_background_task"] = len(pending_bg_tasks) > 0
 
     for obj in reversed(entries):
         if obj.get("type") == "PLANNER_RESPONSE":
@@ -1746,6 +2061,20 @@ def _compute_stats_from_entries(
             stats["last_planner_error"] = obj.get("error")
             stats["last_planner_time"] = obj.get("created_at")
             stats["last_planner_content"] = str(obj.get("content") or "")
+            raw_tcs = obj.get("tool_calls") or []
+            tc_names = (
+                [
+                    str(tc.get("name") or "").strip()
+                    for tc in raw_tcs
+                    if isinstance(tc, dict) and str(tc.get("name") or "").strip()
+                ]
+                if isinstance(raw_tcs, list)
+                else []
+            )
+            stats["last_planner_tool_calls"] = tc_names
+            stats["last_planner_called_ask_question"] = any(
+                n in ("ask_question", "ask_user_question") for n in tc_names
+            )
             break
 
     evidence = analyze_model_evidence(
@@ -1768,6 +2097,16 @@ def _compute_stats_from_entries(
         and stats["last_planner_step"] >= stats["last_step"] - 1
     ):
         stats["has_terminal_error"] = True
+
+    last_st_u = str(stats["last_status"] or "").upper()
+    last_pl_st_u = str(stats["last_planner_status"] or "").upper()
+    stats["last_canceled"] = bool(
+        last_st_u in ("CANCELED", "CANCELLED")
+        or (
+            last_pl_st_u in ("CANCELED", "CANCELLED")
+            and stats["last_planner_step"] >= stats["last_step"] - 1
+        )
+    )
 
     # Only include last.content when last step is ERROR_MESSAGE (never poison from GENERIC stdout)
     err_sources: list[Any] = [stats["last_error"], stats["last_planner_error"]]
@@ -2248,11 +2587,15 @@ def extract_structured_anchors(
             filtered_count += 1
             continue
 
-        # Recover embedded Gen-0 anchor from step 0 continuation prompt if DB override is absent
-        if not embedded_root_anchor and step == 0 and RUNTIME_ANCHOR_BEGIN in raw_content:
-            m_gen0 = _EMBEDDED_GEN0_RE.search(raw_content)
-            if m_gen0:
-                embedded_root_anchor = m_gen0.group(1).strip()
+        # Recover embedded Gen-0 anchor from Gen-2+ step 0 continuation prompt and skip step 0
+        # so machine-generated P0/contract/Step-0 text never leaks into recent_directives.
+        if step == 0 and RUNTIME_ANCHOR_BEGIN in raw_content:
+            if not embedded_root_anchor:
+                m_gen0 = _EMBEDDED_GEN0_RE.search(raw_content)
+                if m_gen0:
+                    embedded_root_anchor = m_gen0.group(1).strip()
+            filtered_count += 1
+            continue
 
         cleaned = _strip_user_request_wrapper(raw_content)
         cleaned = _RUNTIME_ANCHOR_BLOCK_RE.sub("", cleaned).strip()
@@ -2641,3 +2984,1089 @@ def write_monitor_role_flag(cid: str, brain_root: pathlib.Path) -> pathlib.Path:
     }
     atomic_write_text(flag_path, json.dumps(payload, ensure_ascii=False, indent=2) + "\n")
     return flag_path
+
+
+# =============================================================================
+# Phase 3 (V2.2): Pillar 1 (Pending User Turn), Pillar 2 (Execution Contract),
+# Pillar 4 (Read-Only Breakpoint Fingerprint), and Priority RUNTIME_ANCHOR
+# =============================================================================
+
+
+def _cap_head_tail_text(
+    text: str,
+    max_chars: int,
+    overflow_path: str | None = None,
+    *,
+    lang: str = DEFAULT_LANG,
+) -> str:
+    """Cap text to <= max_chars preserving ~35% head + compact marker + ~65% tail.
+
+    Allocating ~65% to the tail ensures a user's actual question placed after a long pasted
+    stack trace or error log is preserved verbatim.
+    """
+    if max_chars <= 0:
+        return ""
+    if len(text) <= max_chars:
+        return text
+
+    is_zh = normalize_lang(lang) == "zh-CN"
+    if overflow_path:
+        sep = (
+            f"\n...[中间省略，原文共 {len(text)} 字；完整版: {overflow_path}]...\n"
+            if is_zh
+            else f"\n...[middle omitted, {len(text)} chars total; full text: {overflow_path}]...\n"
+        )
+    else:
+        sep = (
+            f"\n...[中间省略，原文共 {len(text)} 字]...\n"
+            if is_zh
+            else f"\n...[middle omitted, {len(text)} chars total]...\n"
+        )
+
+    if len(sep) >= max_chars - 16:
+        sep = "\n...[省略]...\n" if is_zh else "\n...[omitted]...\n"
+    if len(sep) >= max_chars - 4:
+        return text[-max_chars:]
+
+    avail = max_chars - len(sep)
+    head_len = int(avail * 0.35)
+    tail_len = avail - head_len
+    head = text[:head_len].rstrip() if head_len > 0 else ""
+    tail = text[-tail_len:].lstrip() if tail_len > 0 else ""
+    capped = f"{head}{sep}{tail}"
+    if len(capped) > max_chars:
+        capped = capped[-max_chars:]
+    return capped
+
+
+def detect_pending_user_turn(
+    entries: list[dict[str, Any]],
+    *,
+    last_user_input: str | None = None,
+    invocation_num: int | None = None,
+    initial_num_steps: int | None = None,
+    max_chars: int = 800,
+    overflow_dir: pathlib.Path | None = None,
+    cid: str | None = None,
+    lang: str | None = None,
+) -> dict[str, Any]:
+    """Detect whether the latest genuine human turn is unanswered / unacted before rollover."""
+    eff_lang = normalize_lang(lang) if lang is not None else resolve_runtime_lang()
+
+    # Chronological deduplication by step_index (keep latest entry per step)
+    dedup_order: list[int] = []
+    by_step: dict[int, dict[str, Any]] = {}
+    fallback_step = 0
+    max_entry_step = -1
+    latest_transcript_user_norm: str | None = None
+
+    for obj in entries or []:
+        if not isinstance(obj, dict):
+            continue
+        raw_step = obj.get("step_index")
+        step = (
+            raw_step
+            if isinstance(raw_step, int) and not isinstance(raw_step, bool)
+            else fallback_step
+        )
+        fallback_step = max(fallback_step, step + 1)
+        if step > max_entry_step:
+            max_entry_step = step
+        if step not in by_step:
+            dedup_order.append(step)
+        by_step[step] = obj
+
+    def _clean_user_text(raw: str) -> str:
+        return _RUNTIME_ANCHOR_BLOCK_RE.sub("", _strip_user_request_wrapper(raw)).strip()
+
+    def _passes_ack_guard(cleaned_text: str) -> bool:
+        if not cleaned_text:
+            return False
+        if re.search(r"[?？]\s*$", cleaned_text) or _CORRECTION_OR_STOP_RE.search(cleaned_text):
+            return True
+        return not _is_pure_ack_noise(cleaned_text)
+
+    # Step 1: Collect genuine human USER_INPUT turns
+    last_turn: tuple[int, str, str] | None = None
+    for step in dedup_order:
+        obj = by_step[step]
+        if obj.get("type") == "USER_INPUT":
+            raw_c = str(obj.get("content") or "")
+            cleaned_any = _clean_user_text(raw_c)
+            if cleaned_any:
+                latest_transcript_user_norm = re.sub(r"\s+", " ", cleaned_any).strip()[:200]
+        if not is_genuine_human_user_input(obj):
+            continue
+        cleaned = _clean_user_text(str(obj.get("content") or ""))
+        if not _passes_ack_guard(cleaned):
+            continue
+        last_turn = (step, cleaned, "transcript")
+
+    # Step 2: Defense-in-depth stdin.lastUserInput fallback (Flush-Lag Guard, P2-2)
+    last_entry_type = entries[-1].get("type") if entries and isinstance(entries[-1], dict) else None
+    allow_fallback = (not entries) or (
+        invocation_num == 0
+        and initial_num_steps is not None
+        and initial_num_steps > 0
+        and max_entry_step < (initial_num_steps - 1)
+        and last_entry_type != "SYSTEM_MESSAGE"
+    )
+    if allow_fallback and isinstance(last_user_input, str) and last_user_input.strip():
+        pseudo = {
+            "type": "USER_INPUT",
+            "source": "USER_EXPLICIT",
+            "content": last_user_input,
+        }
+        if is_genuine_human_user_input(pseudo):
+            cleaned_lui = _clean_user_text(last_user_input)
+            if _passes_ack_guard(cleaned_lui):
+                lui_norm = re.sub(r"\s+", " ", cleaned_lui).strip()[:200]
+                if lui_norm != latest_transcript_user_norm:
+                    synth_step = max(max_entry_step + 1, (initial_num_steps or 1) - 1)
+                    last_turn = (synth_step, cleaned_lui, "stdin_last_user_input")
+
+    if last_turn is None:
+        return {
+            "pending": False,
+            "reason": "no_human_user_turn",
+            "intent_kind": None,
+            "step_index": None,
+            "text": "",
+            "truncated": False,
+            "raw_len": 0,
+            "overflow_file": None,
+            "source": None,
+            "non_rollover_tool_turns": 0,
+        }
+
+    user_step, user_text, source = last_turn
+
+    # Step 3: Intent classification
+    if _QUESTION_INTENT_RE.search(user_text):
+        intent_kind = "question"
+    elif _CORRECTION_OR_STOP_RE.search(user_text):
+        intent_kind = "correction_or_stop"
+    else:
+        intent_kind = "directive"
+
+    # Step 4: Determine answered vs. pending
+    planners_after = [
+        by_step[step]
+        for step in dedup_order
+        if step > user_step
+        and by_step[step].get("type") == "PLANNER_RESPONSE"
+        and by_step[step].get("status") == "DONE"
+    ]
+    non_handoff_final_replies = [
+        p
+        for p in planners_after
+        if not p.get("tool_calls")
+        and bool(str(p.get("content") or "").strip())
+        and not is_handoff_only_reply(p)
+    ]
+    non_rollover_tool_turns = sum(
+        1
+        for p in planners_after
+        if bool(p.get("tool_calls")) and not is_rollover_only_tool_turn(p)
+    )
+    has_substantive_inline_answer = (
+        any(
+            (not is_handoff_only_reply(p))
+            and (not is_rollover_only_tool_turn(p))
+            and len(str(p.get("content") or "").strip()) >= 200
+            for p in planners_after
+        )
+        and non_rollover_tool_turns >= 1
+    )
+
+    if source == "stdin_last_user_input" or len(planners_after) == 0:
+        pending = True
+        reason = "no_planner_response_after_user_turn"
+    elif len(non_handoff_final_replies) > 0:
+        pending = False
+        reason = "answered_by_final_reply"
+    elif intent_kind == "question":
+        is_short_explicit_q = len(user_text) <= 300 and ("?" in user_text or "？" in user_text)
+        max_q_turns = 8 if is_short_explicit_q else 4
+        if (not has_substantive_inline_answer) and non_rollover_tool_turns <= max_q_turns:
+            pending = True
+            reason = "unanswered_question_before_rollover"
+        else:
+            pending = False
+            reason = "question_superseded_or_answered_inline"
+    elif intent_kind == "correction_or_stop":
+        if non_rollover_tool_turns <= 2:
+            pending = True
+            reason = "unanswered_correction_or_stop_before_rollover"
+        else:
+            pending = False
+            reason = "correction_executed_across_turns"
+    else:
+        if user_step > 0 and non_rollover_tool_turns == 0:
+            pending = True
+            reason = "unacted_directive_before_rollover"
+        else:
+            pending = False
+            reason = "directive_already_underway"
+
+    # Step 5: Head+tail capping & overflow preservation (P2-1)
+    raw_len = len(user_text)
+    truncated = raw_len > max_chars
+    overflow_file: str | None = None
+    if truncated and pending and overflow_dir is not None:
+        od = pathlib.Path(overflow_dir)
+        od.mkdir(parents=True, exist_ok=True)
+        raw_prefix = (cid[:8] if cid else "").strip().rstrip("_")
+        safe_prefix = re.sub(r"[^A-Za-z0-9_-]", "_", raw_prefix) if raw_prefix else ""
+        fname = (
+            f"{safe_prefix}_pending_step{user_step}.txt"
+            if safe_prefix
+            else f"pending_step{user_step}.txt"
+        )
+        fpath = od / fname
+        atomic_write_text(fpath, user_text)
+        overflow_file = str(fpath)
+
+    capped_text = (
+        _cap_head_tail_text(user_text, max_chars, overflow_file, lang=eff_lang)
+        if truncated
+        else user_text
+    )
+
+    return {
+        "pending": pending,
+        "reason": reason,
+        "intent_kind": intent_kind,
+        "step_index": user_step,
+        "text": capped_text,
+        "truncated": truncated,
+        "raw_len": raw_len,
+        "overflow_file": overflow_file,
+        "source": source,
+        "non_rollover_tool_turns": non_rollover_tool_turns,
+    }
+
+
+def render_p0_pending_banner(
+    pending_turn: dict[str, Any] | None,
+    *,
+    lang: str = DEFAULT_LANG,
+    max_total_chars: int = 1100,
+) -> str | None:
+    """Render top-of-prompt P0 banner (<= max_total_chars) when an unanswered user turn is pending."""
+    if not isinstance(pending_turn, dict) or not pending_turn.get("pending"):
+        return None
+    eff_lang = normalize_lang(lang)
+    is_zh = eff_lang == "zh-CN"
+    step_idx = pending_turn.get("step_index")
+    step_str = str(step_idx) if step_idx is not None else "?"
+    intent = str(pending_turn.get("intent_kind") or "directive")
+    raw_text = str(pending_turn.get("text") or "").strip()
+    overflow_file = pending_turn.get("overflow_file")
+
+    def _quote_lines(txt: str) -> str:
+        lines = txt.splitlines() or [""]
+        return "\n".join(f"> {ln}" for ln in lines)
+
+    def _assemble(txt: str) -> str:
+        quoted = _quote_lines(txt)
+        if is_zh:
+            return "\n".join(
+                [
+                    P0_UNANSWERED_HEADER_ZH,
+                    f"- 来源步骤：step {step_str}（意图：{intent}）",
+                    "- 用户原话：",
+                    quoted,
+                    "- 强制规则：请先直接回答或优先处理上述用户最新消息（若为暂停/纠偏指令则立即遵照执行），再继续推进交接文档中的既有任务。",
+                ]
+            )
+        return "\n".join(
+            [
+                P0_UNANSWERED_HEADER_EN,
+                f"- Source step: step {step_str} (intent: {intent})",
+                "- Verbatim user message:",
+                quoted,
+                "- Mandatory rule: Address or directly answer this user message FIRST (or follow any stop/correction directive above) before resuming earlier handoff tasks.",
+            ]
+        )
+
+    banner = _assemble(raw_text)
+    if len(banner) <= max_total_chars:
+        return banner
+
+    # Re-cap raw_text with head+tail preservation so trailing question survives inside max_total_chars
+    shell_overhead = len(_assemble(""))
+    extra_quote_overhead = max(0, len(raw_text.splitlines()) * 2)
+    text_budget = max(40, max_total_chars - shell_overhead - extra_quote_overhead)
+    shrunk = _cap_head_tail_text(raw_text, text_budget, overflow_file, lang=eff_lang)
+    banner = _assemble(shrunk)
+    while len(banner) > max_total_chars and text_budget > 20:
+        excess = len(banner) - max_total_chars
+        text_budget = max(20, text_budget - excess - 8)
+        shrunk = _cap_head_tail_text(raw_text, text_budget, overflow_file, lang=eff_lang)
+        banner = _assemble(shrunk)
+
+    if len(banner) > max_total_chars:
+        banner = banner[:max_total_chars]
+    return banner
+
+
+def _summarize_ledger_inline(ledger: dict[str, Any]) -> dict[str, Any]:
+    """Self-contained summary fallback if a caller passes a ledger dict without 'summary'."""
+    existing = ledger.get("summary")
+    if (
+        isinstance(existing, dict)
+        and "unfinished_count" in existing
+        and "actionable_count" in existing
+        and "total" in existing
+    ):
+        return existing
+
+    raw_items = ledger.get("items")
+    items = [it for it in raw_items if isinstance(it, dict)] if isinstance(raw_items, list) else []
+    counts = {"pending": 0, "in_progress": 0, "done": 0, "blocked": 0, "skipped": 0}
+    unfinished_ids: list[str] = []
+    for it in items:
+        st = str(it.get("status") or "pending").strip().lower()
+        if st not in counts:
+            st = "pending"
+        counts[st] += 1
+        if st not in ("done", "skipped") and it.get("id") is not None:
+            unfinished_ids.append(str(it["id"]))
+
+    active_obj: dict[str, Any] | None = None
+    cur_id = ledger.get("current_item_id")
+    if cur_id:
+        for it in items:
+            if str(it.get("id") or "") == str(cur_id) and str(it.get("status") or "") not in (
+                "done",
+                "skipped",
+            ):
+                active_obj = it
+                break
+    if active_obj is None:
+        for wanted in ("in_progress", "pending", "blocked"):
+            for it in items:
+                if str(it.get("status") or "") == wanted:
+                    active_obj = it
+                    break
+            if active_obj is not None:
+                break
+
+    unfinished = counts["pending"] + counts["in_progress"] + counts["blocked"]
+    actionable = counts["pending"] + counts["in_progress"]
+    mode = str(ledger.get("execution_mode") or "").strip().lower()
+    return {
+        "total": len(items),
+        "done": counts["done"],
+        "in_progress": counts["in_progress"],
+        "pending": counts["pending"],
+        "blocked": counts["blocked"],
+        "skipped": counts["skipped"],
+        "unfinished_count": unfinished,
+        "actionable_count": actionable,
+        "unfinished_ids": unfinished_ids,
+        "has_unfinished": unfinished > 0,
+        "is_autonomous_active": bool(mode == "autonomous" and actionable > 0),
+        "active_item": (
+            {
+                "id": str(active_obj.get("id") or ""),
+                "title": str(active_obj.get("title") or ""),
+                "status": str(active_obj.get("status") or "pending"),
+            }
+            if active_obj is not None
+            else None
+        ),
+    }
+
+
+def reconcile_execution_contract(
+    opening_prompt: str,
+    ledger: dict[str, Any] | None,
+    *,
+    lang: str = DEFAULT_LANG,
+    task_ledger_cli_path: str | None = None,
+    cid_hint: str | None = None,
+) -> tuple[str, str | None]:
+    """Reconcile continuation opening prompt against authoritative Task Ledger execution_mode.
+
+    Returns (reconciled_prompt, contract_banner_or_none).
+    When ledger is None, returns (opening_prompt, None) unchanged for 100% backwards compatibility.
+    """
+    _ = (task_ledger_cli_path, cid_hint)
+    if not isinstance(ledger, dict):
+        return opening_prompt, None
+
+    eff_lang = normalize_lang(lang)
+    is_zh = eff_lang == "zh-CN"
+    mode = str(ledger.get("execution_mode") or "autonomous").strip().lower()
+    rev = int(ledger.get("revision") or 1)
+    summary = _summarize_ledger_inline(ledger)
+    unfinished = int(summary.get("unfinished_count") or 0)
+    actionable = int(summary.get("actionable_count") or 0)
+    blocked = int(summary.get("blocked") or 0)
+    active_item = summary.get("active_item") if isinstance(summary.get("active_item"), dict) else None
+
+    if mode == "autonomous" and actionable > 0:
+        act_id = str((active_item or {}).get("id") or "next")
+        raw_title = str((active_item or {}).get("title") or "").strip()
+        act_title = raw_title if len(raw_title) <= 120 else (raw_title[:117].rstrip() + "...")
+        if is_zh:
+            banner = (
+                f"[权威执行契约 · mode=autonomous] 外部任务台账（rev {rev}）尚有 {unfinished} 项未完成"
+                f"（可执行 {actionable} 项；下一项：{act_id}「{act_title}」）。"
+                "本契约优先于下文任何“汇报待命/等待确认”措辞：完成 Step-0 核验后请立即从断点自主推进未完成项，"
+                "切勿停下等待确认；仅遇必须用户拍板的硬阻塞时，先切 --mode awaiting_user 再等待。"
+            )
+        else:
+            banner = (
+                f"[AUTHORITATIVE EXECUTION CONTRACT · mode=autonomous] External Task Ledger (rev {rev}) "
+                f'has {unfinished} unfinished item(s) ({actionable} actionable; next: {act_id} "{act_title}"). '
+                "This contract OVERRIDES any standby/wait-for-confirmation wording below: after Step-0 "
+                "verification, immediately execute the next unfinished item without stopping or asking "
+                "confirmation. Only pause on a hard user-decision blocker after setting --mode awaiting_user."
+            )
+    elif mode == "autonomous" and actionable == 0 and blocked > 0:
+        if is_zh:
+            banner = (
+                f"[权威执行契约 · mode=autonomous/blocked] 任务台账（rev {rev}）剩余 {blocked} 项均处于 blocked 状态。"
+                "请勿盲目重试，先汇总阻塞点并请用户协助解除（或切 --mode awaiting_user）。"
+            )
+        else:
+            banner = (
+                f"[AUTHORITATIVE EXECUTION CONTRACT · mode=autonomous/blocked] All {blocked} remaining "
+                f"item(s) in the Task Ledger (rev {rev}) are marked 'blocked'. Do NOT loop blindly; "
+                "summarize blockers and ask the user how to unblock (or switch to --mode awaiting_user)."
+            )
+    elif mode == "awaiting_user":
+        if is_zh:
+            banner = (
+                f"[权威执行契约 · mode=awaiting_user] 外部任务台账（rev {rev}）处于等待用户决策状态。"
+                "本契约优先于下文任何“直接继续/无需确认”措辞：严禁修改工作区文件或执行副作用命令；"
+                "请读完交接文档后清晰列出待决策项并等待用户回复。"
+            )
+        else:
+            banner = (
+                f"[AUTHORITATIVE EXECUTION CONTRACT · mode=awaiting_user] External Task Ledger (rev {rev}) "
+                "is AWAITING USER INPUT. This contract OVERRIDES any autonomous-resume wording below: "
+                "DO NOT edit workspace files or run side-effecting commands; read the handoff doc, "
+                "summarize the pending decision clearly, and wait for the user."
+            )
+    elif mode == "paused":
+        if is_zh:
+            banner = (
+                f"[权威执行契约 · mode=paused] 外部任务台账（rev {rev}）已暂停。"
+                "在用户明确恢复前严禁自主继续执行；请汇报当前状态并待命。"
+            )
+        else:
+            banner = (
+                f"[AUTHORITATIVE EXECUTION CONTRACT · mode=paused] External Task Ledger (rev {rev}) "
+                "is PAUSED. Do NOT resume autonomous execution until explicitly unpaused by the user; "
+                "report current status and stand by."
+            )
+    else:
+        if is_zh:
+            banner = (
+                f"[权威执行契约 · mode=completed] 任务台账（rev {rev}）全部非跳过项已完成。"
+                "如无收尾复核请求，请简明汇总交付结果并等待用户新指令。"
+            )
+        else:
+            banner = (
+                f"[AUTHORITATIVE EXECUTION CONTRACT · mode=completed] All non-skipped items in the "
+                f"Task Ledger (rev {rev}) are complete. Unless a final review was requested, summarize "
+                "deliverables and wait for the user's next instruction."
+            )
+
+    clean_open = (opening_prompt or "").strip()
+    reconciled = f"{banner}\n\n{clean_open}" if clean_open else banner
+    return reconciled, banner
+
+
+def collect_breakpoint_fingerprint(
+    cwd: str | pathlib.Path | None = None,
+    *,
+    ledger: dict[str, Any] | None = None,
+    cid: str | None = None,
+    max_dirty_paths: int = 10,
+    git_timeout: float = 2.0,
+) -> dict[str, Any]:
+    """Capture a strictly read-only, UTF-8/CJK-safe workspace/git breakpoint fingerprint (zero secrets)."""
+    eff_cwd = pathlib.Path(cwd) if cwd is not None else pathlib.Path.cwd()
+    cwd_basename = eff_cwd.name or "workspace"
+    max_dirty = max(0, int(max_dirty_paths))
+
+    is_git_repo = False
+    git_branch: str | None = None
+    git_head: str | None = None
+    git_dirty = False
+    dirty_count = 0
+    dirty_files: list[str] = []
+    dirty_truncated = False
+    git_error: str | None = None
+
+    def _run_git(args: list[str]) -> subprocess.CompletedProcess[str]:
+        env = dict(os.environ)
+        env["GIT_OPTIONAL_LOCKS"] = "0"
+        return subprocess.run(
+            ["git", *args],
+            cwd=str(eff_cwd),
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=float(git_timeout),
+            env=env,
+        )
+
+    if not (eff_cwd.exists() and eff_cwd.is_dir()):
+        git_error = "cwd_not_found"
+    else:
+        try:
+            probe = _run_git(["rev-parse", "--is-inside-work-tree"])
+            if probe.returncode == 0 and probe.stdout.strip().lower() == "true":
+                is_git_repo = True
+                br = _run_git(["rev-parse", "--abbrev-ref", "HEAD"])
+                if br.returncode == 0 and br.stdout.strip():
+                    git_branch = br.stdout.strip()
+                else:
+                    sym = _run_git(["symbolic-ref", "--short", "HEAD"])
+                    if sym.returncode == 0 and sym.stdout.strip():
+                        git_branch = sym.stdout.strip()
+
+                hd = _run_git(["rev-parse", "--short=12", "HEAD"])
+                if hd.returncode == 0 and hd.stdout.strip():
+                    git_head = hd.stdout.strip()
+                else:
+                    git_head = "UNBORN"
+
+                st = _run_git(["-c", "core.quotePath=false", "status", "--porcelain=v1"])
+                if st.returncode == 0:
+                    all_dirty: list[str] = []
+                    for raw_line in st.stdout.splitlines():
+                        line = raw_line.rstrip("\r\n")
+                        if not line:
+                            continue
+                        if len(line) >= 3:
+                            code = line[:2].strip() or "?"
+                            path_part = line[3:].strip()
+                            all_dirty.append(f"{code} {path_part}" if path_part else line.strip())
+                        else:
+                            all_dirty.append(line.strip())
+                    dirty_count = len(all_dirty)
+                    git_dirty = dirty_count > 0
+                    dirty_files = all_dirty[:max_dirty]
+                    dirty_truncated = dirty_count > max_dirty
+                else:
+                    git_error = (st.stderr.strip() or "git_status_failed")[:160]
+            else:
+                git_error = "not_a_git_repo"
+        except FileNotFoundError:
+            git_error = "git_not_found"
+        except subprocess.TimeoutExpired:
+            git_error = "git_timeout"
+        except OSError as exc:
+            git_error = str(exc)[:160]
+
+    active_item_id: str | None = None
+    active_item_title: str | None = None
+    active_item_status: str | None = None
+    pending_checks: list[dict[str, Any]] = []
+
+    if isinstance(ledger, dict):
+        summary = _summarize_ledger_inline(ledger)
+        act = summary.get("active_item")
+        if isinstance(act, dict):
+            active_item_id = act.get("id")
+            active_item_title = act.get("title")
+            active_item_status = act.get("status")
+        for ck in ledger.get("idempotency_checks") or []:
+            if isinstance(ck, dict) and str(ck.get("status") or "").lower() in ("pending", "needed"):
+                pending_checks.append(
+                    {
+                        "id": ck.get("id"),
+                        "action": ck.get("action"),
+                        "status": ck.get("status"),
+                    }
+                )
+                if len(pending_checks) >= 5:
+                    break
+
+    fp: dict[str, Any] = {
+        "captured_at": now_iso(),
+        "captured_by_cid": cid,
+        "cwd_basename": cwd_basename,
+        "is_git_repo": is_git_repo,
+        "git_branch": git_branch,
+        "git_head": git_head,
+        "git_dirty": git_dirty,
+        "dirty_count": dirty_count,
+        "dirty_files": dirty_files,
+        "dirty_truncated": dirty_truncated,
+        "active_item_id": active_item_id,
+        "active_item_title": active_item_title,
+        "active_item_status": active_item_status,
+        "pending_idempotency_checks": pending_checks,
+    }
+    if git_error:
+        fp["git_error"] = git_error
+    return fp
+
+
+def diff_breakpoint_fingerprints(
+    stored: dict[str, Any] | None,
+    live: dict[str, Any] | None,
+) -> dict[str, Any]:
+    """Compare stored pre-rollover breakpoint against live post-rollover workspace state."""
+    if not isinstance(stored, dict) or not stored:
+        return {
+            "has_stored": False,
+            "git_head_changed": False,
+            "git_branch_changed": False,
+            "dirty_count_changed": False,
+            "dirty_files_added": [],
+            "dirty_files_removed": [],
+            "has_drift": False,
+            "summary": "No stored pre-rollover breakpoint.",
+        }
+
+    live_d = live if isinstance(live, dict) else {}
+    git_head_changed = bool(stored.get("git_head") != live_d.get("git_head"))
+    git_branch_changed = bool(stored.get("git_branch") != live_d.get("git_branch"))
+    stored_count = int(stored.get("dirty_count") or 0)
+    live_count = int(live_d.get("dirty_count") or 0)
+    dirty_count_changed = stored_count != live_count
+
+    stored_files = [str(x) for x in (stored.get("dirty_files") or [])]
+    live_files = [str(x) for x in (live_d.get("dirty_files") or [])]
+    stored_set = set(stored_files)
+    live_set = set(live_files)
+    dirty_files_added = [f for f in live_files if f not in stored_set]
+    dirty_files_removed = [f for f in stored_files if f not in live_set]
+
+    has_drift = bool(
+        git_head_changed
+        or git_branch_changed
+        or dirty_count_changed
+        or dirty_files_added
+        or dirty_files_removed
+    )
+
+    parts: list[str] = []
+    if git_branch_changed:
+        parts.append(f"branch {stored.get('git_branch')} -> {live_d.get('git_branch')}")
+    if git_head_changed:
+        parts.append(f"HEAD {stored.get('git_head')} -> {live_d.get('git_head')}")
+    if dirty_count_changed:
+        parts.append(f"dirty_count {stored_count} -> {live_count}")
+    if dirty_files_added:
+        parts.append(f"+{len(dirty_files_added)} dirty file(s)")
+    if dirty_files_removed:
+        parts.append(f"-{len(dirty_files_removed)} dirty file(s)")
+
+    summary = "; ".join(parts) if parts else "No workspace drift detected."
+    return {
+        "has_stored": True,
+        "git_head_changed": git_head_changed,
+        "git_branch_changed": git_branch_changed,
+        "dirty_count_changed": dirty_count_changed,
+        "dirty_files_added": dirty_files_added,
+        "dirty_files_removed": dirty_files_removed,
+        "has_drift": has_drift,
+        "summary": summary,
+    }
+
+
+def render_step0_verification_clause(
+    *,
+    root_lineage_id: str,
+    task_ledger_cli_path: str | None = None,
+    lang: str = DEFAULT_LANG,
+) -> str:
+    """Render shell-portable Step-0 Pre-Mutation Verification clause using --root-lineage-id."""
+    eff_lang = normalize_lang(lang)
+    is_zh = eff_lang == "zh-CN"
+    cli = (task_ledger_cli_path or "task_ledger.py").strip()
+    rid = (root_lineage_id or "").strip()
+    verify_cmd = f'python -X utf8 "{cli}" verify --root-lineage-id "{rid}"'
+    if is_zh:
+        return (
+            "[Step-0 写前幂等核验] 在修改文件、提交、推送或重跑有副作用的命令前，"
+            f"请先核查本地工作区与 Git 实际状态（或运行 `{verify_cmd}`）"
+            "并逐一确认待核验幂等项，避免重复执行交接前已完成的操作。"
+        )
+    return (
+        "[Step-0 Pre-Mutation Verification] Before editing files, committing, pushing, or "
+        "re-running side-effecting commands, inspect actual git/workspace state "
+        f"(or run `{verify_cmd}`) and confirm each pending idempotency check to avoid "
+        "duplicating work already completed before rollover."
+    )
+
+
+_OVERFLOW_SUFFIX_RE = re.compile(
+    r"(\n?\.\.\.\[(?:已截断[^\]]*|truncated[^\]]*|转存:[^\]]*|saved:[^\]]*)\]|\s*\((?:完整原文已转存|full text saved):[^)]+\))\s*$",
+    re.IGNORECASE,
+)
+
+
+def _truncate_preserving_overflow(text: str, budget: int, *, lang: str = DEFAULT_LANG) -> str:
+    if budget <= 0:
+        return ""
+    if len(text) <= budget:
+        return text
+
+    m = _OVERFLOW_SUFFIX_RE.search(text)
+    if m:
+        suffix = m.group(1)
+        body = text[: m.start()]
+        if len(suffix) + 6 <= budget:
+            keep = max(0, budget - len(suffix) - 3)
+            return body[:keep].rstrip() + "..." + suffix
+
+    if budget <= 3:
+        return text[:budget]
+    return text[: budget - 3].rstrip() + "..."
+
+
+def _format_anchor_directive_entry(item: Any, *, lang: str = DEFAULT_LANG) -> str:
+    if isinstance(item, str):
+        return item.strip()
+    if isinstance(item, dict):
+        step = item.get("step_index")
+        text = str(item.get("text") or item.get("content") or "").strip()
+        overflow = item.get("overflow_path") or item.get("overflow_file")
+        prefix = f"[step {step}] " if step is not None else ""
+        if overflow and str(overflow) not in text:
+            suffix = (
+                f" (完整原文已转存: {overflow})"
+                if normalize_lang(lang) == "zh-CN"
+                else f" (full text saved: {overflow})"
+            )
+        else:
+            suffix = ""
+        return f"{prefix}{text}{suffix}".strip()
+    return str(item).strip()
+
+
+def _cap_line(line: str, limit: int) -> str:
+    if len(line) <= limit:
+        return line
+    if limit <= 3:
+        return line[:limit]
+    return line[: limit - 3].rstrip() + "..."
+
+
+def _fit_heading_body(heading: str, body: str, budget: int, *, lang: str) -> str:
+    if not body or budget < len(heading) + 8:
+        return ""
+    full = f"{heading}\n{body}"
+    if len(full) <= budget:
+        return full
+    body_budget = budget - len(heading) - 1
+    trimmed = _truncate_preserving_overflow(body, body_budget, lang=lang)
+    return f"{heading}\n{trimmed}" if trimmed else ""
+
+
+def _fit_recent_directives(heading: str, entries: list[str], budget: int, *, lang: str) -> str:
+    """Trim recent directives oldest-first so the newest directive and overflow pointer survive."""
+    if not entries or budget < len(heading) + 12:
+        return ""
+    # Try dropping oldest items first until the remaining suffix fits
+    for start in range(len(entries)):
+        cand = heading + "\n" + "\n".join(entries[start:])
+        if len(cand) <= budget:
+            return cand
+    # Even the single newest directive exceeds budget -> truncate the newest directive preserving overflow
+    newest = entries[-1]
+    avail = budget - len(heading) - 1
+    trimmed = _truncate_preserving_overflow(newest, avail, lang=lang)
+    return f"{heading}\n{trimmed}" if trimmed else ""
+
+
+def _build_ledger_snapshot_section(
+    ledger: dict[str, Any],
+    *,
+    budget: int,
+    task_ledger_cli_path: str | None,
+    lang: str,
+) -> str:
+    is_zh = normalize_lang(lang) == "zh-CN"
+    heading = "### 任务台账快照" if is_zh else "### Task Ledger Snapshot"
+    if budget < len(heading) + 20:
+        return ""
+
+    summary = _summarize_ledger_inline(ledger)
+    mode = str(ledger.get("execution_mode") or "autonomous")
+    rev = int(ledger.get("revision") or 1)
+    done = int(summary.get("done") or 0)
+    total = int(summary.get("total") or 0)
+    unfinished = int(summary.get("unfinished_count") or 0)
+    blocked = int(summary.get("blocked") or 0)
+
+    lines: list[str] = [
+        heading,
+        f"- mode={mode} | rev={rev} | done={done}/{total} (unfinished={unfinished}, blocked={blocked})",
+    ]
+    goal = str(ledger.get("goal") or "").strip()
+    if goal:
+        g_prefix = "- 目标：" if is_zh else "- Goal: "
+        lines.append(_cap_line(g_prefix + goal, 140))
+
+    raw_items = ledger.get("items") if isinstance(ledger.get("items"), list) else []
+    unfin_items = [
+        it
+        for it in raw_items
+        if isinstance(it, dict) and str(it.get("status") or "pending") not in ("done", "skipped")
+    ]
+    for it in unfin_items[:5]:
+        iid = str(it.get("id") or "")
+        ist = str(it.get("status") or "pending")
+        ititle = str(it.get("title") or "").strip()
+        lines.append(_cap_line(f"- [{ist}] {iid}: {ititle}", 100))
+    if len(unfin_items) > 5:
+        extra = len(unfin_items) - 5
+        lines.append(f"- ... (+{extra} 项未列出)" if is_zh else f"- ... (+{extra} more)")
+
+    if task_ledger_cli_path:
+        rid = str(ledger.get("root_lineage_id") or "").strip()
+        cli_line = (
+            f'- CLI: `python -X utf8 "{task_ledger_cli_path}" update --root-lineage-id "{rid}" --set-status <id>=done`'
+            if rid
+            else f'- CLI: `python -X utf8 "{task_ledger_cli_path}" update --set-status <id>=done`'
+        )
+        candidate = "\n".join(lines + [cli_line])
+        if len(candidate) <= budget:
+            lines.append(cli_line)
+
+    # Fit within budget by dropping optional tail lines first
+    while len("\n".join(lines)) > budget and len(lines) > 2:
+        lines.pop()
+    text = "\n".join(lines)
+    if len(text) > budget:
+        text = _cap_line(text, budget)
+    return text
+
+
+def _build_breakpoint_section(
+    breakpoint_fp: dict[str, Any] | None,
+    ledger: dict[str, Any] | None,
+    *,
+    budget: int,
+    lang: str,
+) -> str:
+    is_zh = normalize_lang(lang) == "zh-CN"
+    heading = "### 断点指纹与幂等核验" if is_zh else "### Breakpoint & Idempotency"
+    if budget < len(heading) + 20:
+        return ""
+
+    bp = breakpoint_fp if isinstance(breakpoint_fp, dict) and breakpoint_fp else None
+    pending_checks: list[dict[str, Any]] = []
+    if bp and isinstance(bp.get("pending_idempotency_checks"), list):
+        pending_checks = [ck for ck in bp["pending_idempotency_checks"] if isinstance(ck, dict)]
+    elif isinstance(ledger, dict) and isinstance(ledger.get("idempotency_checks"), list):
+        pending_checks = [
+            ck
+            for ck in ledger["idempotency_checks"]
+            if isinstance(ck, dict) and str(ck.get("status") or "").lower() in ("pending", "needed")
+        ]
+
+    if bp is None and not pending_checks:
+        return ""
+
+    lines: list[str] = [heading]
+    if bp is not None:
+        cwd_base = str(bp.get("cwd_basename") or "workspace")
+        if bp.get("is_git_repo"):
+            branch = str(bp.get("git_branch") or "HEAD")
+            head = str(bp.get("git_head") or "UNBORN")
+            dcount = int(bp.get("dirty_count") or 0)
+            dfiles = [str(x) for x in (bp.get("dirty_files") or [])[:5]]
+            d_preview = f" [{', '.join(dfiles)}]" if dfiles else ""
+            lines.append(_cap_line(f"- repo={cwd_base} | git={branch}@{head} | dirty={dcount}{d_preview}", 220))
+        else:
+            lines.append(_cap_line(f"- repo={cwd_base} | git=none", 120))
+
+        act_id = bp.get("active_item_id")
+        act_title = bp.get("active_item_title")
+        act_status = bp.get("active_item_status")
+        if act_id:
+            lines.append(
+                _cap_line(
+                    f"- active={act_id} ({act_status or 'in_progress'}): {str(act_title or '').strip()}",
+                    120,
+                )
+            )
+
+    for ck in pending_checks[:3]:
+        ck_id = str(ck.get("id") or "")
+        ck_st = str(ck.get("status") or "pending")
+        ck_act = str(ck.get("action") or "").strip()
+        lines.append(_cap_line(f"- [{ck_st}] {ck_id}: {ck_act}", 100))
+
+    if len(lines) <= 1:
+        return ""
+    while len("\n".join(lines)) > budget and len(lines) > 2:
+        lines.pop()
+    text = "\n".join(lines)
+    if len(text) > budget:
+        text = _cap_line(text, budget)
+    return text
+
+
+def render_runtime_anchor_block(
+    *,
+    header_lines: list[str],
+    root_anchor: str | None,
+    recent_directives: list[Any],
+    ledger: dict[str, Any] | None = None,
+    breakpoint_fp: dict[str, Any] | None = None,
+    task_ledger_cli_path: str | None = None,
+    hard_cap: int = 4000,
+    lang: str = DEFAULT_LANG,
+) -> str:
+    """Render priority-budgeted RUNTIME_ANCHOR block strictly <= hard_cap chars.
+
+    Guarantees:
+      - len(block) <= hard_cap (even under extreme tight hard_cap=600 with long header paths)
+      - block.startswith(RUNTIME_ANCHOR_BEGIN) and block.endswith(RUNTIME_ANCHOR_END)
+      - Every subsection starts with '### ', preserving _EMBEDDED_GEN0_RE boundaries across Gen 2..N.
+    """
+    eff_lang = normalize_lang(lang)
+    is_zh = eff_lang == "zh-CN"
+
+    cleaned_headers = [str(line) for line in (header_lines or []) if str(line).strip()]
+    if not cleaned_headers or cleaned_headers[0].strip() != RUNTIME_ANCHOR_BEGIN:
+        cleaned_headers = [RUNTIME_ANCHOR_BEGIN, *cleaned_headers]
+
+    has_ledger = isinstance(ledger, dict)
+    if has_ledger:
+        mirror_path = ledger.get("mirror_path")
+        if mirror_path and not any(str(mirror_path) in h for h in cleaned_headers):
+            cleaned_headers.append(
+                f"- 任务台账镜像：`{mirror_path}`"
+                if is_zh
+                else f"- Task Ledger Mirror: `{mirror_path}`"
+            )
+
+    header_text = "\n".join(cleaned_headers)
+    footer_line = RUNTIME_ANCHOR_END
+    body_budget = max(0, hard_cap - len(header_text) - len(footer_line) - 4)
+
+    eff_bp: dict[str, Any] | None = None
+    if isinstance(breakpoint_fp, dict) and breakpoint_fp:
+        eff_bp = breakpoint_fp
+    elif has_ledger and isinstance(ledger.get("breakpoint"), dict) and ledger.get("breakpoint"):
+        eff_bp = ledger["breakpoint"]
+
+    has_pending_checks = bool(
+        (eff_bp and eff_bp.get("pending_idempotency_checks"))
+        or (
+            has_ledger
+            and any(
+                isinstance(ck, dict) and str(ck.get("status") or "").lower() in ("pending", "needed")
+                for ck in (ledger.get("idempotency_checks") or [])
+            )
+        )
+    )
+    has_p3 = bool(eff_bp is not None or has_pending_checks)
+
+    p2_sec = ""
+    p3_sec = ""
+    if has_ledger or has_p3:
+        if has_ledger:
+            p2_cap = min(900, int(body_budget * 0.28))
+            p2_sec = _build_ledger_snapshot_section(
+                ledger,
+                budget=p2_cap,
+                task_ledger_cli_path=task_ledger_cli_path,
+                lang=eff_lang,
+            )
+        if has_p3:
+            p3_cap = min(650, int(body_budget * 0.20))
+            p3_sec = _build_breakpoint_section(
+                eff_bp,
+                ledger,
+                budget=p3_cap,
+                lang=eff_lang,
+            )
+
+    used_p23 = sum(len(s) + 1 for s in (p2_sec, p3_sec) if s)
+    rem_p45 = max(0, body_budget - used_p23)
+
+    p4_heading = (
+        "### Gen-0 根锚点（不可遗忘约束）"
+        if is_zh
+        else "### Gen-0 Root Anchor (Non-Negotiable Constraints)"
+    )
+    p5_heading = "### 本代近期实质指令" if is_zh else "### Recent Substantive Directives"
+
+    p4_body = str(root_anchor or "").strip()
+    p5_entries: list[str] = []
+    for idx, item in enumerate(recent_directives or [], start=1):
+        formatted = _format_anchor_directive_entry(item, lang=eff_lang)
+        if formatted:
+            p5_entries.append(f"{idx}. {formatted}")
+
+    p4_sec = ""
+    p5_sec = ""
+    if p4_body and not p5_entries:
+        p4_sec = _fit_heading_body(p4_heading, p4_body, rem_p45, lang=eff_lang)
+    elif p5_entries and not p4_body:
+        p5_sec = _fit_recent_directives(p5_heading, p5_entries, rem_p45, lang=eff_lang)
+    elif p4_body and p5_entries:
+        p4_full = f"{p4_heading}\n{p4_body}"
+        p5_full = p5_heading + "\n" + "\n".join(p5_entries)
+        if len(p4_full) + 1 + len(p5_full) <= rem_p45:
+            p4_sec, p5_sec = p4_full, p5_full
+        else:
+            p4_floor = min(len(p4_full), min(1100, rem_p45))
+            min_p5_useful = len(p5_heading) + 40
+            if rem_p45 - p4_floor - 1 < min_p5_useful:
+                p4_sec = _fit_heading_body(p4_heading, p4_body, rem_p45, lang=eff_lang)
+                p5_sec = ""
+            else:
+                if len(p4_full) + 1 + min_p5_useful <= rem_p45:
+                    p4_budget = len(p4_full)
+                else:
+                    p4_budget = max(
+                        p4_floor,
+                        rem_p45 - 1 - min(len(p5_full), max(0, rem_p45 - 1 - p4_floor)),
+                    )
+                p4_sec = _fit_heading_body(p4_heading, p4_body, p4_budget, lang=eff_lang)
+                p5_budget = max(0, rem_p45 - (len(p4_sec) + 1 if p4_sec else 0))
+                p5_sec = _fit_recent_directives(p5_heading, p5_entries, p5_budget, lang=eff_lang)
+
+    sections = [p2_sec, p3_sec, p4_sec, p5_sec]
+
+    def _assemble(secs: list[str]) -> str:
+        parts = [header_text, *[s for s in secs if s], footer_line]
+        return "\n".join(parts)
+
+    block = _assemble(sections)
+
+    # Reverse-priority shrink: P5 (3) -> P4 (2) -> P3 (1) -> P2 (0)
+    if len(block) > hard_cap:
+        for idx in (3, 2, 1, 0):
+            if len(block) <= hard_cap:
+                break
+            if not sections[idx]:
+                continue
+            excess = len(block) - hard_cap
+            if len(sections[idx]) <= excess + 32:
+                sections[idx] = ""
+            else:
+                new_lim = max(0, len(sections[idx]) - excess - 4)
+                sections[idx] = _truncate_preserving_overflow(
+                    sections[idx], new_lim, lang=eff_lang
+                )
+            block = _assemble(sections)
+
+    # Final defensive header clamp (P1-6): guarantees <= hard_cap + BEGIN/END preserved
+    if len(block) > hard_cap:
+        reserve = len(footer_line) + 1
+        if hard_cap >= len(RUNTIME_ANCHOR_BEGIN) + reserve:
+            block = block[: max(0, hard_cap - reserve)].rstrip() + "\n" + footer_line
+        else:
+            block = block[: max(0, hard_cap)]
+
+    return block

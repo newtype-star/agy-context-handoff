@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""State, extraction, prompt assembly, lineage adoption, continuation spawning, and pin-switching helper (V2.1)."""
+"""State, extraction, prompt assembly, lineage adoption, continuation spawning, anti-stall, and task ledger helper (V2.2)."""
 
 from __future__ import annotations
 
@@ -34,6 +34,9 @@ from _common import (
     analyze_model_evidence,
     atomic_write_text,
     call_conv_service,
+    collect_breakpoint_fingerprint,
+    detect_pending_user_turn,
+    diff_breakpoint_fingerprints,
     extract_opening_prompt,
     extract_structured_anchors,
     format_continuation_title,
@@ -51,7 +54,11 @@ from _common import (
     read_last_planner_full,
     read_state_safe,
     read_transcript_tail,
+    reconcile_execution_contract,
     reconcile_voice_clause,
+    render_p0_pending_banner,
+    render_runtime_anchor_block,
+    render_step0_verification_clause,
     resolve_runtime_lang,
     save_state_atomic,
     validate_handoff_doc,
@@ -59,23 +66,35 @@ from _common import (
 )
 import lineage_db as _lineage_db
 from lineage_db import (
+    VALID_EXECUTION_MODES,
+    CompletionGateError,
+    RevisionConflictError,
     acquire_preparing_lease,
     commit_handoff,
     get_default_db_path,
     get_default_handoffs_dir,
     get_lineage_ancestors,
     get_session_lineage,
+    get_task_ledger,
+    get_task_ledger_for_cid,
+    init_task_ledger,
     inspect_lock,
     mark_lock_aborted,
     mark_lock_created,
+    reset_task_ledger_stall,
     resolve_leaf_descendant,
+    resolve_root_lineage_id,
+    update_task_ledger,
     update_voice_clause,
     upsert_session_lineage,
+    validate_root_lineage_id,
 )
 
 VOICE_CLAUSE_DAYTIME = VOICE_CLAUSE_DAYTIME_EN
 VOICE_CLAUSE_SILENT = VOICE_CLAUSE_SILENT_EN
 _HARD_ANCHOR_BLOCK_CAP = 4000
+MAX_STALL_NUDGES = 3
+_SAFE_CHECK_ID_RE = re.compile(r"^[A-Za-z0-9_.-]{1,64}$")
 ORCHESTRATOR_PLAN_MODE_NOTE_EN = (
     "Phase 0 Verification 4 Note: API CreateConversation preserves the Orchestrator model ID (no downgrade to flash), "
     "but does not automatically enable UI Plan mode; toggle Plan mode manually in the UI if two-phase Plan-Execute approval is required."
@@ -92,7 +111,11 @@ def _get_orchestrator_plan_mode_note(lang: str = DEFAULT_LANG) -> str:
 
 
 def _resolve_lang(args: argparse.Namespace, db_path: pathlib.Path | None = None) -> str:
-    cli_lang = getattr(args, "lang", None) or getattr(args, "_top_lang", None)
+    cli_lang = (
+        getattr(args, "lang", None)
+        or getattr(args, "_ledger_lang", None)
+        or getattr(args, "_top_lang", None)
+    )
     return resolve_runtime_lang(cli_lang, db_path=db_path)
 
 
@@ -121,8 +144,84 @@ def _detect_search_cli_path() -> str | None:
     return None
 
 
+def _detect_task_ledger_cli_path() -> str | None:
+    """Auto-detect companion task_ledger.py from workspace or installed C-Lite plugin."""
+    candidates = [
+        pathlib.Path(__file__).resolve().parent.parent.parent / "agy-context-handoff" / "scripts" / "task_ledger.py",
+        pathlib.Path.home() / ".gemini" / "config" / "plugins" / "agy-context-handoff" / "scripts" / "task_ledger.py",
+    ]
+    for p in candidates:
+        if p.is_file():
+            return str(p)
+    return None
+
+
+def _read_ctx_state_safe(cid: str, brain_root: pathlib.Path) -> dict[str, Any]:
+    path = pathlib.Path(brain_root) / cid / "scratch" / "ctx_state.json"
+    try:
+        if not path.is_file():
+            return {}
+        data = json.loads(path.read_text(encoding="utf-8", errors="replace"))
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def _has_ctx_state_stop_veto(ctx_state: dict[str, Any], tr: dict[str, Any]) -> str | None:
+    if not isinstance(ctx_state, dict) or not ctx_state:
+        return None
+    stop_reason = ctx_state.get("last_stop_reason")
+    stop_fully_idle = ctx_state.get("last_stop_fully_idle")
+    stop_step = ctx_state.get("last_stop_step")
+    if not (isinstance(stop_step, int) and not isinstance(stop_step, bool)):
+        return None
+    last_step = int(tr.get("last_step") if tr.get("last_step") is not None else -1)
+    last_human_step = int(
+        tr.get("last_human_user_step") if tr.get("last_human_user_step") is not None else -1
+    )
+    if stop_step >= (last_step - 1) and last_human_step <= stop_step:
+        if stop_reason == "USER_CANCELED":
+            return "ctx_state_user_canceled"
+        if stop_fully_idle is False:
+            return "ctx_state_not_fully_idle"
+    return None
+
+
+def _load_slot_task_ledger(
+    slot: dict[str, Any],
+    cid: str,
+    db_path: pathlib.Path | None,
+    *,
+    lin: dict[str, Any] | None = None,
+    handoffs_dir: pathlib.Path | None = None,
+) -> tuple[str, dict[str, Any] | None]:
+    lin_root = str(lin.get("root_lineage_id") or "").strip() if isinstance(lin, dict) else ""
+    slot_root = str(slot.get("root_lineage_id") or "").strip()
+    preferred_root = lin_root or slot_root
+    ledger: dict[str, Any] | None = None
+    if preferred_root:
+        try:
+            ledger = get_task_ledger(preferred_root, db_path=db_path, handoffs_dir=handoffs_dir)
+        except Exception:
+            ledger = None
+    if ledger is None:
+        try:
+            ledger = get_task_ledger_for_cid(cid, db_path=db_path, handoffs_dir=handoffs_dir)
+        except Exception:
+            ledger = None
+    if ledger is not None and ledger.get("root_lineage_id"):
+        return str(ledger["root_lineage_id"]), ledger
+    if preferred_root:
+        return preferred_root, None
+    try:
+        resolved = resolve_root_lineage_id(cid, db_path=db_path)
+        return (resolved or cid), None
+    except Exception:
+        return cid, None
+
+
 def _resolve_db_path(args: argparse.Namespace) -> pathlib.Path:
-    raw = getattr(args, "db", None)
+    raw = getattr(args, "db", None) or getattr(args, "_ledger_db", None)
     return pathlib.Path(raw) if raw else get_default_db_path()
 
 
@@ -505,6 +604,10 @@ def _apply_slot_adoption_record(
     slot["last_force_inject_ctx"] = 0
     slot["consecutive_error_nudges"] = 0
     slot["last_nudged_step"] = None
+    slot["consecutive_stall_nudges"] = 0
+    slot["last_stall_nudge_step"] = None
+    slot["last_stall_nudge_at"] = None
+    slot["last_stall_nudge_rev"] = None
     if migrated:
         slot.pop("history", None)
 
@@ -590,6 +693,10 @@ def build_slot_record(
         "last_force_inject_ctx": 0,
         "consecutive_error_nudges": 0,
         "last_nudged_step": None,
+        "consecutive_stall_nudges": 0,
+        "last_stall_nudge_step": None,
+        "last_stall_nudge_at": None,
+        "last_stall_nudge_rev": None,
     }
     runtime_info = {
         "runState": st.get("runState"),
@@ -892,6 +999,7 @@ def cmd_tail(args: argparse.Namespace) -> int:
 
 def cmd_mark(args: argparse.Namespace) -> int:
     brain_root = get_brain_root()
+    db_path = _resolve_db_path(args)
     sp = pathlib.Path(args.state)
     if not args.all and not args.slot:
         print("Provide either a slot name or --all", file=sys.stderr)
@@ -907,19 +1015,30 @@ def cmd_mark(args: argparse.Namespace) -> int:
                 f"Could not map --ui-model {args.ui_model!r}; keeping existing model"
             )
 
-    # Pre-read current ctx outside state lock if --force-injected was passed without --ctx
+    # Pre-read current ctx and ledger revision outside state lock when needed
     ctx_by_cid: dict[str, int] = {}
-    if args.force_injected and args.ctx is None:
+    stall_ledger_by_cid: dict[str, tuple[str, int | None]] = {}
+    need_ctx_preread = bool(args.force_injected and args.ctx is None)
+    need_stall_preread = bool(args.stall_nudge_step is not None or args.reset_stall_nudges)
+    if need_ctx_preread or need_stall_preread:
         try:
             snap = read_state_safe(sp)
             cand = snap.get("slots", []) if args.all else [s for s in snap.get("slots", []) if s["name"] == args.slot]
-            cache = TranscriptCache()
+            cache = TranscriptCache() if need_ctx_preread else None
             for s in cand:
                 c = s.get("conversation_id")
-                if c:
+                if not c:
+                    continue
+                if cache is not None:
                     cur_ctx = int(cache.read_stats(c, brain_root).get("ctx") or 0)
                     if cur_ctx > 0:
                         ctx_by_cid[c] = cur_ctx
+                if need_stall_preread:
+                    root_id_s, ldg = _load_slot_task_ledger(s, c, db_path)
+                    stall_ledger_by_cid[c] = (
+                        root_id_s,
+                        int(ldg["revision"]) if (ldg is not None and ldg.get("revision") is not None) else None,
+                    )
         except Exception:
             pass
 
@@ -982,6 +1101,22 @@ def cmd_mark(args: argparse.Namespace) -> int:
             if args.nudge_step is not None:
                 slot["last_nudged_step"] = args.nudge_step
                 slot["consecutive_error_nudges"] = (slot.get("consecutive_error_nudges") or 0) + 1
+            # Phase 3 Pillar 3: apply --reset-stall-nudges strictly BEFORE --stall-nudge-step
+            if args.reset_stall_nudges:
+                slot["consecutive_stall_nudges"] = 0
+                slot["last_stall_nudge_step"] = None
+                slot["last_stall_nudge_at"] = None
+                slot["last_stall_nudge_rev"] = None
+            if args.stall_nudge_step is not None:
+                slot["last_stall_nudge_step"] = args.stall_nudge_step
+                slot["last_stall_nudge_at"] = ts_now
+                slot["consecutive_stall_nudges"] = int(slot.get("consecutive_stall_nudges") or 0) + 1
+                if args.stall_nudge_rev is not None:
+                    slot["last_stall_nudge_rev"] = args.stall_nudge_rev
+                else:
+                    cid_s = str(slot.get("conversation_id") or "")
+                    _, ldg_rev = stall_ledger_by_cid.get(cid_s, ("", None))
+                    slot["last_stall_nudge_rev"] = ldg_rev
 
         result_box["targets"] = [dict(s) for s in targets]
 
@@ -989,6 +1124,35 @@ def cmd_mark(args: argparse.Namespace) -> int:
     if result_box["not_found"]:
         print(f"Slot not found: {args.slot}", file=sys.stderr)
         return 1
+
+    # Best-effort mirror outer stall telemetry into SQLite stall_state_json without bumping revision
+    if need_stall_preread:
+        for slot_out in result_box["targets"]:
+            cid_s = str(slot_out.get("conversation_id") or "")
+            rid_s, ldg_rev = stall_ledger_by_cid.get(
+                cid_s,
+                (str(slot_out.get("root_lineage_id") or ""), None),
+            )
+            if not rid_s:
+                continue
+            try:
+                if ldg_rev is None and get_task_ledger(rid_s, db_path=db_path) is None:
+                    continue
+                patch = {
+                    "outer_stall_nudges": int(slot_out.get("consecutive_stall_nudges") or 0),
+                    "outer_last_nudge_at": slot_out.get("last_stall_nudge_at"),
+                    "outer_last_nudge_step": slot_out.get("last_stall_nudge_step"),
+                    "outer_last_nudge_rev": slot_out.get("last_stall_nudge_rev"),
+                }
+                update_task_ledger(
+                    rid_s,
+                    stall_state_patch=patch,
+                    bump_revision=False,
+                    updated_by_cid=cid_s or None,
+                    db_path=db_path,
+                )
+            except Exception:
+                pass
 
     targets_out = result_box["targets"]
     if len(targets_out) == 1 and not args.all:
@@ -1302,6 +1466,248 @@ def cmd_prepare_handoff(args: argparse.Namespace) -> int:
     return 0
 
 
+def _render_stall_nudge_templates(
+    *,
+    nudge_id: str,
+    attempt: int,
+    max_attempts: int,
+    ledger_rev: int,
+    unfinished_count: int,
+    unfinished_items: list[dict[str, Any]],
+    active_item: dict[str, Any] | None,
+    lang: str = DEFAULT_LANG,
+) -> tuple[str, str]:
+    is_zh = lang == "zh-CN"
+    marker = f"[stall-nudge:{nudge_id}]"
+    eff_active = active_item or (unfinished_items[0] if unfinished_items else None)
+    act_id = str((eff_active or {}).get("id") or "next").strip()
+    act_title = (
+        str((eff_active or {}).get("title") or "")
+        .replace("\r", " ")
+        .replace("\n", " ")
+        .strip()
+    )
+    if len(act_title) > 100:
+        act_title = act_title[:97].rstrip() + "..."
+
+    top_items = unfinished_items[:3]
+    if is_zh:
+        top3_str = "；".join(
+            f"{str(it.get('id') or '')}「{str(it.get('title') or '').replace(chr(13), ' ').replace(chr(10), ' ').strip()}」（{str(it.get('status') or 'pending')}）"
+            for it in top_items
+        )
+        template_a = (
+            f"[会话监控 · 任务停顿恢复] {marker}（第 {attempt}/{max_attempts} 次）\n"
+            f"检测到本自治会话已空闲停顿，但任务台账（rev {ledger_rev}）尚有 {unfinished_count} 项未完成：{top3_str}。\n"
+            f"Step-0 核验：请先检查本地文件与 Git 实际状态以避免重复写入，再立即从当前项（{act_id}「{act_title}」）继续推进。\n"
+            "完成条目后请更新台账；若当前确在等待用户决策或需暂停，请将台账切换为 `--mode awaiting_user` 或 `--mode paused` 以停止续推提醒。"
+        )
+        template_b = (
+            f"[会话监控 · 任务停顿恢复] {marker}（第 {attempt}/{max_attempts} 次）"
+            f"任务台账（rev {ledger_rev}）尚有 {unfinished_count} 项未完成（下一项：{act_id}「{act_title}」）。"
+            "请先核验本地文件与 Git 状态防重复写入，再立即继续推进；"
+            "若需等用户决策请将台账切为 --mode awaiting_user 或 --mode paused。"
+        ).replace("\r", " ").replace("\n", " ")
+        return template_a, template_b
+
+    top3_str = "; ".join(
+        f'{str(it.get("id") or "")} "{str(it.get("title") or "").replace(chr(13), " ").replace(chr(10), " ").strip()}" ({str(it.get("status") or "pending")})'
+        for it in top_items
+    )
+    template_a = (
+        f"[Session Monitor · Task Stall Recovery] {marker} (Attempt {attempt}/{max_attempts})\n"
+        f"This autonomous session has been idle while the Task Ledger (rev {ledger_rev}) still has {unfinished_count} unfinished item(s): {top3_str}.\n"
+        f'Step-0 check: inspect local file/git state first to avoid duplicate side effects, then immediately resume from the active item ({act_id} "{act_title}").\n'
+        "After finishing items, update the Task Ledger; if you are intentionally waiting on a user decision or paused, update the ledger to `--mode awaiting_user` or `--mode paused` so supervision stops nudging."
+    )
+    template_b = (
+        f"[Session Monitor · Task Stall Recovery] {marker} (Attempt {attempt}/{max_attempts}) "
+        f'Task Ledger (rev {ledger_rev}) still has {unfinished_count} unfinished item(s) (next: {act_id} "{act_title}"). '
+        "Check local workspace/git state first to avoid duplicate writes, then resume immediately; "
+        "if waiting on user decision, switch ledger to --mode awaiting_user or --mode paused."
+    ).replace("\r", " ").replace("\n", " ")
+    return template_a, template_b
+
+
+def cmd_prepare_stall_nudge(args: argparse.Namespace) -> int:
+    brain_root = get_brain_root()
+    db_path = _resolve_db_path(args)
+    lang = _resolve_lang(args, db_path)
+    sp = pathlib.Path(args.state)
+    state = read_state_safe(sp)
+    slot = next((s for s in state.get("slots", []) if s["name"] == args.slot), None)
+    if not slot:
+        print(f"Slot not found: {args.slot}", file=sys.stderr)
+        return 1
+
+    cid = slot["conversation_id"]
+    delivery_mode = args.delivery_mode or slot.get("delivery_mode") or "send_message"
+    lin = get_session_lineage(cid, db_path=db_path)
+    root_lineage_id, ledger = _load_slot_task_ledger(slot, cid, db_path, lin=lin)
+
+    lock = inspect_lock(cid, db_path=db_path)
+    leaf = resolve_leaf_descendant(cid, db_path=db_path)
+    lock_state = lock.get("state") if lock else None
+    lock_blocked = bool(
+        lock
+        and (
+            (lock_state == "preparing" and bool(lock.get("lease_active")))
+            or lock_state in ("created", "committed", "revisited")
+        )
+    )
+
+    swarm_info = inspect_swarm_and_subagents(cid, brain_root)
+    active_swarm_workers = _extract_active_swarm_workers(swarm_info)
+
+    parent_orch = _resolve_parent_orchestrator(cid, db_path)
+    tr = TranscriptCache().read_stats(
+        cid,
+        brain_root,
+        state_model=slot.get("model"),
+        parent_orchestrator=parent_orch,
+    )
+    last_step = int(tr.get("last_step") if tr.get("last_step") is not None else -1)
+    ctx_state = _read_ctx_state_safe(cid, brain_root)
+
+    def _emit_skip(reason: str) -> int:
+        print(json.dumps({
+            "should_nudge": False,
+            "skip_reason": reason,
+            "slot": args.slot,
+            "cid": cid,
+            "root_lineage_id": root_lineage_id,
+            "delivery_mode": delivery_mode,
+            "lang": lang,
+            "ledger_revision": int(ledger["revision"]) if ledger else None,
+            "execution_mode": ledger.get("execution_mode") if ledger else None,
+            "last_step": last_step,
+            "lock_blocked": lock_blocked,
+            "active_swarm_workers": active_swarm_workers,
+        }, ensure_ascii=False, indent=2))
+        return 0
+
+    if slot.get("status", "watching") != "watching":
+        return _emit_skip(f"slot_status_{slot.get('status')}")
+    if leaf and leaf.get("cid") and leaf["cid"] != cid:
+        return _emit_skip("leaf_descendant_exists")
+    if lock_blocked:
+        return _emit_skip("lock_blocked")
+    if (brain_root / cid / "scratch" / "handed_off.lock").is_file():
+        return _emit_skip("handed_off_lock_exists")
+    if ledger is None:
+        return _emit_skip("no_task_ledger")
+    if str(ledger.get("execution_mode") or "") != "autonomous":
+        return _emit_skip(f"ledger_mode_{ledger.get('execution_mode')}")
+
+    summary = ledger.get("summary") if isinstance(ledger.get("summary"), dict) else {}
+    if int(summary.get("actionable_count") or 0) <= 0:
+        return _emit_skip("no_actionable_items")
+    if active_swarm_workers:
+        return _emit_skip("active_swarm_workers")
+    if tr.get("has_terminal_error"):
+        return _emit_skip("terminal_error")
+    if tr.get("last_canceled"):
+        return _emit_skip("last_canceled")
+    if tr.get("has_pending_background_task"):
+        return _emit_skip("pending_background_task")
+    if tr.get("in_plan_mode"):
+        return _emit_skip("in_plan_mode")
+    if tr.get("last_planner_called_ask_question"):
+        return _emit_skip("ask_question_pending")
+    ctx_veto = _has_ctx_state_stop_veto(ctx_state, tr)
+    if ctx_veto is not None:
+        return _emit_skip(ctx_veto)
+
+    # Recompute recovered identically to sentinel.py (P1-5)
+    stored_nudges = int(slot.get("consecutive_stall_nudges") or 0)
+    last_nudge_step = slot.get("last_stall_nudge_step")
+    last_nudge_rev = slot.get("last_stall_nudge_rev")
+    ledger_rev = int(ledger.get("revision") or 0)
+    last_human_step = int(
+        tr.get("last_human_user_step") if tr.get("last_human_user_step") is not None else -1
+    )
+    recovered = bool(
+        stored_nudges > 0
+        and (
+            (last_nudge_rev is not None and ledger_rev > int(last_nudge_rev))
+            or (last_nudge_step is not None and last_human_step > int(last_nudge_step))
+        )
+    )
+    effective_nudges = 0 if recovered else stored_nudges
+    if effective_nudges >= MAX_STALL_NUDGES:
+        return _emit_skip("max_stall_nudges_reached")
+
+    attempt = effective_nudges + 1
+    nudge_id = f"sn_{uuid.uuid4().hex[:8]}"
+    marker = f"[stall-nudge:{nudge_id}]"
+
+    raw_items = ledger.get("items") if isinstance(ledger.get("items"), list) else []
+    unfinished_items = [
+        it
+        for it in raw_items
+        if isinstance(it, dict) and str(it.get("status") or "pending") not in ("done", "skipped")
+    ]
+    unfinished_count = int(summary.get("unfinished_count") or len(unfinished_items))
+    active_item = summary.get("active_item") if isinstance(summary.get("active_item"), dict) else None
+
+    template_a, template_b = _render_stall_nudge_templates(
+        nudge_id=nudge_id,
+        attempt=attempt,
+        max_attempts=MAX_STALL_NUDGES,
+        ledger_rev=ledger_rev,
+        unfinished_count=unfinished_count,
+        unfinished_items=unfinished_items,
+        active_item=active_item,
+        lang=lang,
+    )
+    prompt_text = template_a if delivery_mode == "send_message" else template_b
+
+    mark_args: list[str] = ["mark", "--state", str(args.state), args.slot]
+    if recovered:
+        mark_args.append("--reset-stall-nudges")
+    mark_args.extend([
+        "--stall-nudge-step",
+        str(last_step),
+        "--stall-nudge-rev",
+        str(ledger_rev),
+    ])
+    if args.db:
+        mark_args.extend(["--db", str(args.db)])
+
+    helper_script = str(pathlib.Path(__file__).resolve())
+    reset_part = " --reset-stall-nudges" if recovered else ""
+    db_part = f' --db "{args.db}"' if args.db else ""
+    mark_cmd = (
+        f'python -X utf8 "{helper_script}" mark --state "{args.state}" {args.slot}'
+        f"{reset_part} --stall-nudge-step {last_step} --stall-nudge-rev {ledger_rev}{db_part}"
+    )
+
+    print(json.dumps({
+        "should_nudge": True,
+        "slot": args.slot,
+        "cid": cid,
+        "root_lineage_id": root_lineage_id,
+        "delivery_mode": delivery_mode,
+        "lang": lang,
+        "nudge_id": nudge_id,
+        "marker": marker,
+        "attempt": attempt,
+        "max_attempts": MAX_STALL_NUDGES,
+        "recovered": recovered,
+        "ledger_revision": ledger_rev,
+        "unfinished_items": unfinished_items,
+        "last_step": last_step,
+        "lock_blocked": lock_blocked,
+        "active_swarm_workers": active_swarm_workers,
+        "prompt_text": prompt_text,
+        "template_a": template_a,
+        "template_b": template_b,
+        "mark_args": mark_args,
+        "mark_command": mark_cmd,
+    }, ensure_ascii=False, indent=2))
+    return 0
+
+
 def cmd_build_prompt(args: argparse.Namespace) -> int:
     brain_root = get_brain_root()
     db_path = _resolve_db_path(args)
@@ -1331,8 +1737,31 @@ def cmd_build_prompt(args: argparse.Namespace) -> int:
         return 1
 
     lin = get_session_lineage(cid, db_path=db_path)
-    root_lineage_id = (lin.get("root_lineage_id") if lin else None) or slot.get("root_lineage_id") or cid
+    root_lineage_id, ledger = _load_slot_task_ledger(slot, cid, db_path, lin=lin)
     current_gen = int((lin.get("generation") if lin else None) or slot.get("generation") or 1)
+
+    # Pillar 4 cross-project CWD safety: ONLY capture live git fingerprint when --cwd is explicitly passed
+    explicit_cwd = getattr(args, "cwd", None)
+    breakpoint_fp: dict[str, Any] | None = None
+    if explicit_cwd:
+        breakpoint_fp = collect_breakpoint_fingerprint(cwd=explicit_cwd, ledger=ledger, cid=cid)
+        if ledger is not None:
+            try:
+                updated_ledger = update_task_ledger(
+                    str(ledger["root_lineage_id"]),
+                    breakpoint=breakpoint_fp,
+                    bump_revision=False,
+                    updated_by_cid=cid,
+                    db_path=db_path,
+                )
+                ledger = updated_ledger
+            except Exception:
+                ledger = dict(ledger)
+                ledger["breakpoint"] = breakpoint_fp
+    elif isinstance(ledger, dict):
+        stored_bp = ledger.get("breakpoint")
+        if isinstance(stored_bp, dict) and stored_bp:
+            breakpoint_fp = stored_bp
 
     doc_path = _select_handoff_doc_path(
         full.get("referenced_md_files", []),
@@ -1386,6 +1815,7 @@ def cmd_build_prompt(args: argparse.Namespace) -> int:
     # Inject unified YAML metadata + complete ancestor list idempotently (skip if inner lock owns doc)
     ancestors = get_lineage_ancestors(cid, db_path=db_path, brain_root=brain_root)
     search_cli_path = _detect_search_cli_path()
+    task_ledger_cli_path = _detect_task_ledger_cli_path()
     metadata: dict[str, Any] = {
         "handoff_schema": "2.1",
         "lineage_id": root_lineage_id,
@@ -1403,6 +1833,11 @@ def cmd_build_prompt(args: argparse.Namespace) -> int:
     }
     if search_cli_path:
         metadata["search_cli_path"] = search_cli_path
+    if ledger is not None:
+        if ledger.get("mirror_path"):
+            metadata["task_ledger_path"] = str(ledger["mirror_path"])
+        if ledger.get("execution_mode"):
+            metadata["execution_mode"] = str(ledger["execution_mode"])
 
     active_lock = inspect_lock(cid, db_path=db_path)
     inner_lock_active = bool(
@@ -1416,10 +1851,37 @@ def cmd_build_prompt(args: argparse.Namespace) -> int:
     if not inner_lock_active:
         inject_handoff_metadata_and_ancestors(doc_path, metadata, ancestors)
 
+    # P0-2 + P2-1: read transcript_full.jsonl & isolate overflow_dir under canonical handoffs root
+    entries = read_entries_prefer_full(cid, brain_root)
+    root_anchor_override = lin.get("root_anchor_text") if lin else None
+    overflow_dir = get_default_handoffs_dir() / root_lineage_id / "anchors"
+
+    # Pillar 1: Detect unanswered user question / stop / unacted directive & hoist P0 banner above opening_prompt
+    pending_turn = detect_pending_user_turn(
+        entries,
+        max_chars=800,
+        overflow_dir=overflow_dir,
+        cid=cid,
+        lang=lang,
+    )
+    p0_banner = render_p0_pending_banner(pending_turn, lang=lang, max_total_chars=1100)
+
     # Extract opening prompt (strict line-anchored HANDOFF_PROMPT_BEGIN/END preferred)
     extracted_prompt = extract_opening_prompt(str(full.get("content") or ""), doc_content=raw_doc_content)
+    ledger_mode_low = str(ledger.get("execution_mode") or "").lower() if ledger is not None else ""
     if extracted_prompt and extracted_prompt.strip():
         opening_prompt = _reconcile_voice_clause(extracted_prompt.strip(), voice_clause)
+    elif ledger is not None and ledger_mode_low in ("awaiting_user", "paused"):
+        if is_zh:
+            opening_prompt = (
+                f"请先完整读取交接文档 `{doc_path}`，核对当前进展、已定约束与未决项。"
+                f"读完后请清晰汇总待用户决策或暂停状态并待命等待用户回复（{voice_clause}）。"
+            )
+        else:
+            opening_prompt = (
+                f"Please read the handoff document `{doc_path}` in full first to review current progress, established constraints, and pending items. "
+                f"After reading the handoff document, clearly summarize the pending decision or paused state and stand by for the user ({voice_clause})."
+            )
     elif is_zh:
         opening_prompt = (
             f"请先完整读取交接文档 `{doc_path}`，核对当前进展、已定约束与未决项。"
@@ -1434,23 +1896,38 @@ def cmd_build_prompt(args: argparse.Namespace) -> int:
             "or report ready and stand by if waiting on a user decision."
         )
 
-    # P0-2 + P2-1: read transcript_full.jsonl & isolate overflow_dir under canonical handoffs root
-    entries = read_entries_prefer_full(cid, brain_root)
-    root_anchor_override = lin.get("root_anchor_text") if lin else None
-    overflow_dir = get_default_handoffs_dir() / root_lineage_id / "anchors"
+    # Pillar 2: Reconcile opening prompt against authoritative Task Ledger execution_mode
+    reconciled_opening, contract_banner = reconcile_execution_contract(
+        opening_prompt,
+        ledger,
+        lang=lang,
+        task_ledger_cli_path=task_ledger_cli_path,
+        cid_hint=cid,
+    )
 
-    # Reserve exact overhead for RUNTIME_ANCHOR header + footer so total block <= 4,000 chars
-    header_probe = "\n".join(
-        _build_anchor_header_lines(
+    # Pillar 4: Shell-portable Step-0 Pre-Mutation Verification clause (--root-lineage-id)
+    has_bp_signal = bool(
+        isinstance(breakpoint_fp, dict)
+        and (breakpoint_fp.get("is_git_repo") or breakpoint_fp.get("pending_idempotency_checks"))
+    )
+    step0_clause: str | None = None
+    if ledger is not None or has_bp_signal:
+        step0_clause = render_step0_verification_clause(
             root_lineage_id=root_lineage_id,
-            generation=current_gen,
-            doc_path=doc_path,
-            voice_clause=voice_clause,
-            search_cli_path=search_cli_path,
+            task_ledger_cli_path=task_ledger_cli_path,
             lang=lang,
         )
-        + [RUNTIME_ANCHOR_END]
+
+    # Reserve exact overhead for RUNTIME_ANCHOR header + footer so total block <= 4,000 chars
+    header_lines = _build_anchor_header_lines(
+        root_lineage_id=root_lineage_id,
+        generation=current_gen,
+        doc_path=doc_path,
+        voice_clause=voice_clause,
+        search_cli_path=search_cli_path,
+        lang=lang,
     )
+    header_probe = "\n".join(header_lines + [RUNTIME_ANCHOR_END])
     inner_budget = max(400, _HARD_ANCHOR_BLOCK_CAP - len(header_probe) - 80)
 
     anchors_res = _call_extract_structured_anchors(
@@ -1463,21 +1940,30 @@ def cmd_build_prompt(args: argparse.Namespace) -> int:
         cid=cid,
         lang=lang,
     )
-    anchor_block = _format_runtime_anchor_block(
-        anchors_res,
-        root_lineage_id=root_lineage_id,
-        generation=current_gen,
-        doc_path=doc_path,
-        voice_clause=voice_clause,
-        search_cli_path=search_cli_path,
-        root_anchor_fallback=root_anchor_override,
+    root_anchor_text = _extract_root_anchor_text(anchors_res) or (
+        root_anchor_override.strip() if root_anchor_override else None
+    )
+    recent_directives = _extract_recent_directives(anchors_res)
+    anchor_block = render_runtime_anchor_block(
+        header_lines=header_lines,
+        root_anchor=root_anchor_text,
+        recent_directives=recent_directives,
+        ledger=ledger,
+        breakpoint_fp=breakpoint_fp,
+        task_ledger_cli_path=task_ledger_cli_path,
         hard_cap=_HARD_ANCHOR_BLOCK_CAP,
         lang=lang,
     )
 
-    # Assemble prompt without duplicating or contradicting voice clauses
-    parts = [opening_prompt, anchor_block]
-    final_prompt = "\n\n".join(parts).strip() + "\n"
+    # Deterministic continuation prompt order (P0 -> Execution Contract + opening_prompt -> Step-0 -> RUNTIME_ANCHOR)
+    parts: list[str] = []
+    if p0_banner:
+        parts.append(p0_banner)
+    parts.append(reconciled_opening)
+    if step0_clause:
+        parts.append(step0_clause)
+    parts.append(anchor_block)
+    final_prompt = "\n\n".join(p for p in parts if p).strip() + "\n"
 
     out_path = pathlib.Path(args.out)
     atomic_write_text(out_path, final_prompt)
@@ -1501,6 +1987,16 @@ def cmd_build_prompt(args: argparse.Namespace) -> int:
         "orchestrator_enabled": orch_enabled,
         "model_evidence": model_ev,
         "anchors": anchors_res,
+        "pending_user_turn": pending_turn,
+        "p0_hoisted": bool(p0_banner),
+        "task_ledger_present": ledger is not None,
+        "task_ledger_path": str(ledger["mirror_path"]) if (ledger and ledger.get("mirror_path")) else None,
+        "execution_mode": ledger.get("execution_mode") if ledger else None,
+        "ledger_revision": ledger.get("revision") if ledger else None,
+        "execution_contract_applied": bool(contract_banner),
+        "breakpoint_captured": breakpoint_fp is not None,
+        "breakpoint": breakpoint_fp,
+        "step0_clause_applied": bool(step0_clause),
     }, ensure_ascii=False, indent=2))
     return 0
 
@@ -1912,6 +2408,10 @@ def cmd_spawn(args: argparse.Namespace) -> int:
         target["last_force_inject_ctx"] = 0
         target["consecutive_error_nudges"] = 0
         target["last_nudged_step"] = None
+        target["consecutive_stall_nudges"] = 0
+        target["last_stall_nudge_step"] = None
+        target["last_stall_nudge_at"] = None
+        target["last_stall_nudge_rev"] = None
         if migrated_here:
             target.pop("history", None)
 
@@ -1944,6 +2444,588 @@ def cmd_spawn(args: argparse.Namespace) -> int:
     return 0
 
 
+# =============================================================================
+# Phase 3 Pillar 2: Outer `ledger` Subcommand Group (Parity with task_ledger.py)
+# =============================================================================
+
+
+def _emit_ledger_json(payload: dict[str, Any]) -> None:
+    print(json.dumps(payload, ensure_ascii=False, indent=2))
+
+
+def _parse_ledger_item_spec(spec: str) -> dict[str, Any]:
+    raw = (spec or "").strip()
+    if not raw:
+        raise ValueError("invalid_item_spec:empty")
+    if raw.startswith("{"):
+        parsed = json.loads(raw)
+        if not isinstance(parsed, dict):
+            raise ValueError("invalid_item_spec:expected_json_object")
+        return parsed
+    if ":" not in raw:
+        raise ValueError(f"invalid_item_spec:expected '<id>:<title>' or JSON object, got {raw!r}")
+    item_id, title = raw.split(":", 1)
+    item_id = item_id.strip()
+    title = title.strip()
+    if not item_id or not title:
+        raise ValueError(f"invalid_item_spec:empty id or title in {raw!r}")
+    return {"id": item_id, "title": title}
+
+
+def _parse_ledger_check_spec(spec: str, auto_idx: int) -> dict[str, Any]:
+    raw = (spec or "").strip()
+    if not raw:
+        raise ValueError("invalid_check_spec:empty")
+    if raw.startswith("{"):
+        parsed = json.loads(raw)
+        if not isinstance(parsed, dict):
+            raise ValueError("invalid_check_spec:expected_json_object")
+        return parsed
+    if ":" in raw:
+        left, right = raw.split(":", 1)
+        left_s = left.strip()
+        right_s = right.strip()
+        if left_s and right_s and _SAFE_CHECK_ID_RE.fullmatch(left_s):
+            return {"id": left_s, "action": right_s}
+    return {"id": f"chk_{auto_idx}", "action": raw}
+
+
+def _parse_ledger_kv_spec(spec: str, field_name: str) -> tuple[str, str]:
+    raw = (spec or "").strip()
+    if "=" not in raw:
+        raise ValueError(f"invalid_{field_name}_spec:expected '<id>=<value>', got {raw!r}")
+    key, val = raw.split("=", 1)
+    key = key.strip()
+    val = val.strip()
+    if not key:
+        raise ValueError(f"invalid_{field_name}_spec:empty id in {raw!r}")
+    return key, val
+
+
+def _resolve_ledger_context(
+    args: argparse.Namespace,
+) -> tuple[str, str | None, pathlib.Path, pathlib.Path | None, str]:
+    db_path = _resolve_db_path(args)
+    lang = _resolve_lang(args, db_path)
+    raw_handoffs = getattr(args, "handoffs_dir", None) or getattr(args, "_ledger_handoffs_dir", None)
+    handoffs_dir = pathlib.Path(raw_handoffs) if raw_handoffs else None
+
+    state_arg = getattr(args, "state", None) or getattr(args, "_ledger_state", None)
+    slot_arg = getattr(args, "slot", None) or getattr(args, "_ledger_slot", None)
+    cid_arg = getattr(args, "cid", None) or getattr(args, "_ledger_cid", None)
+    root_arg = getattr(args, "root_lineage_id", None) or getattr(args, "_ledger_root_lineage_id", None)
+
+    slot_obj: dict[str, Any] | None = None
+    if slot_arg or state_arg:
+        if not state_arg or not slot_arg:
+            raise ValueError("missing_state_or_slot:both --state and --slot must be provided together")
+        st = read_state_safe(pathlib.Path(state_arg))
+        slot_obj = next((s for s in st.get("slots", []) if s.get("name") == slot_arg), None)
+        if slot_obj is None:
+            raise ValueError(f"slot_not_found:{slot_arg}")
+
+    cid: str | None = None
+    if cid_arg and str(cid_arg).strip():
+        cid = str(cid_arg).strip()
+    elif slot_obj is not None and slot_obj.get("conversation_id"):
+        cid = str(slot_obj["conversation_id"]).strip()
+    elif not root_arg:
+        env_cid = os.environ.get("ANTIGRAVITY_CONVERSATION_ID", "").strip()
+        if env_cid:
+            cid = env_cid
+
+    if root_arg and str(root_arg).strip():
+        root_id = str(root_arg).strip()
+    elif slot_obj is not None:
+        slot_root = str(slot_obj.get("root_lineage_id") or "").strip()
+        resolved_from_cid = resolve_root_lineage_id(cid, db_path=db_path) if cid else ""
+        if resolved_from_cid and cid and resolved_from_cid != cid:
+            root_id = resolved_from_cid
+        else:
+            root_id = slot_root or resolved_from_cid or (cid or "")
+    elif cid:
+        root_id = resolve_root_lineage_id(cid, db_path=db_path)
+    else:
+        raise ValueError(
+            "missing_target:provide --root-lineage-id, --state with --slot, --cid, or ANTIGRAVITY_CONVERSATION_ID"
+        )
+
+    validated_root = validate_root_lineage_id(root_id)
+    return validated_root, cid, db_path, handoffs_dir, lang
+
+
+def _handle_ledger_exception(exc: Exception, root_lineage_id: str | None = None) -> int:
+    if isinstance(exc, RevisionConflictError):
+        payload: dict[str, Any] = {
+            "ok": False,
+            "reason": "revision_conflict",
+            "detail": str(exc),
+        }
+        if root_lineage_id:
+            payload["root_lineage_id"] = root_lineage_id
+        _emit_ledger_json(payload)
+        return 2
+    if isinstance(exc, CompletionGateError):
+        payload = {
+            "ok": False,
+            "reason": "completion_gate_blocked",
+            "detail": str(exc),
+            "unfinished_ids": exc.unfinished_ids,
+            "unfinished_items": exc.unfinished_items,
+        }
+        if root_lineage_id:
+            payload["root_lineage_id"] = root_lineage_id
+        _emit_ledger_json(payload)
+        return 2
+    if isinstance(exc, json.JSONDecodeError):
+        payload = {
+            "ok": False,
+            "reason": "invalid_json",
+            "detail": str(exc),
+        }
+        if root_lineage_id:
+            payload["root_lineage_id"] = root_lineage_id
+        _emit_ledger_json(payload)
+        return 2
+    if isinstance(exc, ValueError):
+        msg = str(exc)
+        reason = msg.split(":", 1)[0].strip() or "validation_error"
+        payload = {
+            "ok": False,
+            "reason": reason,
+            "detail": msg,
+        }
+        if root_lineage_id:
+            payload["root_lineage_id"] = root_lineage_id
+        _emit_ledger_json(payload)
+        return 2
+    payload = {
+        "ok": False,
+        "reason": "io_error",
+        "detail": str(exc),
+    }
+    if root_lineage_id:
+        payload["root_lineage_id"] = root_lineage_id
+    _emit_ledger_json(payload)
+    return 1
+
+
+def _render_ledger_markdown(ledger: dict[str, Any], *, lang: str = DEFAULT_LANG) -> str:
+    is_zh = lang == "zh-CN"
+    summary = ledger.get("summary") if isinstance(ledger.get("summary"), dict) else {}
+    lines: list[str] = []
+    if is_zh:
+        lines.append(f"# 任务台账 `{ledger.get('root_lineage_id')}`")
+        lines.append(
+            f"- 模式：`{ledger.get('execution_mode')}` | 修订号：`{ledger.get('revision')}` | "
+            f"进度：{summary.get('done', 0)}/{summary.get('total', 0)}（未完成 {summary.get('unfinished_count', 0)}，阻塞 {summary.get('blocked', 0)}）"
+        )
+        lines.append(f"- 目标：{ledger.get('goal')}")
+        if ledger.get("mirror_path"):
+            lines.append(f"- 镜像路径：`{ledger.get('mirror_path')}`")
+        lines.append("\n## 任务条目")
+    else:
+        lines.append(f"# Task Ledger `{ledger.get('root_lineage_id')}`")
+        lines.append(
+            f"- Mode: `{ledger.get('execution_mode')}` | Revision: `{ledger.get('revision')}` | "
+            f"Progress: {summary.get('done', 0)}/{summary.get('total', 0)} (unfinished={summary.get('unfinished_count', 0)}, blocked={summary.get('blocked', 0)})"
+        )
+        lines.append(f"- Goal: {ledger.get('goal')}")
+        if ledger.get("mirror_path"):
+            lines.append(f"- Mirror: `{ledger.get('mirror_path')}`")
+        lines.append("\n## Items")
+
+    for it in ledger.get("items") or []:
+        if not isinstance(it, dict):
+            continue
+        st = str(it.get("status") or "pending")
+        box = "x" if st == "done" else ("-" if st == "skipped" else " ")
+        cur_mark = " *(current)*" if it.get("id") == ledger.get("current_item_id") else ""
+        line = f"- [{box}] `{it.get('id')}` [{st}] {it.get('title')}{cur_mark}"
+        if it.get("dod"):
+            line += f" | DoD: {it.get('dod')}"
+        if it.get("evidence"):
+            line += f" | Evidence: {it.get('evidence')}"
+        lines.append(line)
+
+    criteria = ledger.get("acceptance_criteria") or []
+    if criteria:
+        lines.append("\n## 验收标准" if is_zh else "\n## Acceptance Criteria")
+        for c in criteria:
+            lines.append(f"- {c}")
+
+    checks = ledger.get("idempotency_checks") or []
+    if checks:
+        lines.append("\n## 幂等核验项" if is_zh else "\n## Idempotency Checks")
+        for ck in checks:
+            if isinstance(ck, dict):
+                lines.append(f"- [{ck.get('status')}] `{ck.get('id')}`: {ck.get('action')}")
+
+    return "\n".join(lines)
+
+
+def cmd_ledger_init(args: argparse.Namespace) -> int:
+    root_id: str | None = None
+    try:
+        root_id, cid, db_path, handoffs_dir, _ = _resolve_ledger_context(args)
+        mode = str(args.mode or "autonomous").strip().lower()
+        if mode not in VALID_EXECUTION_MODES:
+            raise ValueError(f"invalid_execution_mode:{mode}")
+
+        items: list[dict[str, Any]] = []
+        if args.items_file:
+            fpath = pathlib.Path(args.items_file)
+            if not fpath.is_file():
+                raise ValueError(f"invalid_items_file:not_found:{fpath}")
+            loaded = json.loads(fpath.read_text(encoding="utf-8", errors="replace").lstrip("\ufeff"))
+            if isinstance(loaded, dict) and isinstance(loaded.get("items"), list):
+                raw_list = loaded["items"]
+            elif isinstance(loaded, list):
+                raw_list = loaded
+            else:
+                raise ValueError("invalid_items_file:expected JSON list or object with 'items' list")
+            for elem in raw_list:
+                if isinstance(elem, str):
+                    items.append(_parse_ledger_item_spec(elem))
+                elif isinstance(elem, dict):
+                    items.append(elem)
+                else:
+                    raise ValueError("invalid_items_file:elements must be dicts or strings")
+        for spec in args.item or []:
+            items.append(_parse_ledger_item_spec(spec))
+
+        checks: list[dict[str, Any]] = []
+        for idx, cspec in enumerate(args.idempotency_check or [], start=1):
+            checks.append(_parse_ledger_check_spec(cspec, idx))
+
+        bp: dict[str, Any] | None = None
+        if args.capture_breakpoint:
+            preview_ledger = {
+                "execution_mode": mode,
+                "items": items,
+                "idempotency_checks": checks,
+            }
+            bp = collect_breakpoint_fingerprint(
+                cwd=args.cwd or os.getcwd(),
+                ledger=preview_ledger,
+                cid=cid,
+            )
+
+        ledger = init_task_ledger(
+            root_id,
+            goal=args.goal,
+            items=items,
+            execution_mode=mode,
+            acceptance_criteria=list(args.criterion or []),
+            idempotency_checks=checks,
+            breakpoint=bp,
+            updated_by_cid=cid,
+            overwrite=bool(args.overwrite),
+            force_complete=bool(args.force_complete),
+            db_path=db_path,
+            handoffs_dir=handoffs_dir,
+        )
+        out: dict[str, Any] = {
+            "ok": True,
+            "action": "init",
+            "root_lineage_id": ledger["root_lineage_id"],
+            "revision": ledger["revision"],
+            "mirror_path": ledger.get("mirror_path"),
+            "ledger": ledger,
+        }
+        if ledger.get("mirror_warning"):
+            out["mirror_warning"] = ledger["mirror_warning"]
+        _emit_ledger_json(out)
+        return 0
+    except Exception as exc:
+        return _handle_ledger_exception(exc, root_id)
+
+
+def cmd_ledger_update(args: argparse.Namespace) -> int:
+    root_id: str | None = None
+    try:
+        root_id, cid, db_path, handoffs_dir, _ = _resolve_ledger_context(args)
+        mode_val: str | None = None
+        if args.mode is not None:
+            mode_val = str(args.mode).strip().lower()
+            if mode_val not in VALID_EXECUTION_MODES:
+                raise ValueError(f"invalid_execution_mode:{mode_val}")
+
+        add_items = [_parse_ledger_item_spec(s) for s in (args.add_item or [])]
+
+        updates_by_id: dict[str, dict[str, Any]] = {}
+        for spec in args.set_status or []:
+            iid, st = _parse_ledger_kv_spec(spec, "set_status")
+            updates_by_id.setdefault(iid, {"id": iid})["status"] = st
+        for spec in args.evidence or []:
+            iid, ev = _parse_ledger_kv_spec(spec, "evidence")
+            updates_by_id.setdefault(iid, {"id": iid})["evidence"] = ev
+        for spec in args.dod or []:
+            iid, dv = _parse_ledger_kv_spec(spec, "dod")
+            updates_by_id.setdefault(iid, {"id": iid})["dod"] = dv
+        item_updates = list(updates_by_id.values()) or None
+
+        add_checks = [
+            _parse_ledger_check_spec(cspec, idx)
+            for idx, cspec in enumerate(args.add_idempotency_check or [], start=1)
+        ] or None
+
+        check_updates: list[dict[str, Any]] = []
+        for spec in args.set_check_status or []:
+            ck_id, cst = _parse_ledger_kv_spec(spec, "set_check_status")
+            check_updates.append({"id": ck_id, "status": cst})
+
+        criteria_arg = list(args.criterion) if args.criterion else None
+
+        has_substantive_args = any(
+            [
+                args.goal is not None,
+                mode_val is not None,
+                bool(add_items),
+                bool(item_updates),
+                args.current_item is not None,
+                criteria_arg is not None,
+                bool(add_checks),
+                bool(check_updates),
+                bool(args.force_complete),
+            ]
+        )
+
+        if has_substantive_args or not args.capture_breakpoint:
+            ledger = update_task_ledger(
+                root_id,
+                expected_revision=args.expected_revision,
+                goal=args.goal,
+                execution_mode=mode_val,
+                force_complete=bool(args.force_complete),
+                add_items=add_items or None,
+                item_updates=item_updates,
+                current_item_id=args.current_item,
+                acceptance_criteria=criteria_arg,
+                add_idempotency_checks=add_checks,
+                idempotency_updates=check_updates or None,
+                updated_by_cid=cid,
+                db_path=db_path,
+                handoffs_dir=handoffs_dir,
+            )
+            if args.capture_breakpoint:
+                bp = collect_breakpoint_fingerprint(
+                    cwd=args.cwd or os.getcwd(),
+                    ledger=ledger,
+                    cid=cid,
+                )
+                ledger = update_task_ledger(
+                    root_id,
+                    breakpoint=bp,
+                    bump_revision=False,
+                    updated_by_cid=cid,
+                    db_path=db_path,
+                    handoffs_dir=handoffs_dir,
+                )
+        else:
+            existing = get_task_ledger(root_id, db_path=db_path, handoffs_dir=handoffs_dir)
+            if existing is None:
+                raise ValueError(f"task_ledger_not_found:{root_id}")
+            bp = collect_breakpoint_fingerprint(
+                cwd=args.cwd or os.getcwd(),
+                ledger=existing,
+                cid=cid,
+            )
+            ledger = update_task_ledger(
+                root_id,
+                expected_revision=args.expected_revision,
+                breakpoint=bp,
+                bump_revision=False,
+                updated_by_cid=cid,
+                db_path=db_path,
+                handoffs_dir=handoffs_dir,
+            )
+
+        out: dict[str, Any] = {
+            "ok": True,
+            "action": "update",
+            "root_lineage_id": ledger["root_lineage_id"],
+            "revision": ledger["revision"],
+            "mirror_path": ledger.get("mirror_path"),
+            "ledger": ledger,
+        }
+        if ledger.get("mirror_warning"):
+            out["mirror_warning"] = ledger["mirror_warning"]
+        _emit_ledger_json(out)
+        return 0
+    except Exception as exc:
+        return _handle_ledger_exception(exc, root_id)
+
+
+def cmd_ledger_show(args: argparse.Namespace) -> int:
+    root_id: str | None = None
+    try:
+        root_id, _, db_path, handoffs_dir, lang = _resolve_ledger_context(args)
+        fmt = str(args.format or "json").strip().lower()
+        if fmt not in ("json", "markdown"):
+            raise ValueError(f"invalid_format:{fmt}")
+        ledger = get_task_ledger(root_id, db_path=db_path, handoffs_dir=handoffs_dir)
+        if ledger is None:
+            if fmt == "markdown":
+                print(
+                    f"未找到血缘链 `{root_id}` 的任务台账。"
+                    if lang == "zh-CN"
+                    else f"No task ledger found for lineage `{root_id}`."
+                )
+            else:
+                _emit_ledger_json({"ok": True, "exists": False, "root_lineage_id": root_id})
+            return 0
+        if fmt == "markdown":
+            print(_render_ledger_markdown(ledger, lang=lang))
+        else:
+            _emit_ledger_json({
+                "ok": True,
+                "exists": True,
+                "root_lineage_id": ledger["root_lineage_id"],
+                "ledger": ledger,
+            })
+        return 0
+    except Exception as exc:
+        return _handle_ledger_exception(exc, root_id)
+
+
+def cmd_ledger_verify(args: argparse.Namespace) -> int:
+    root_id: str | None = None
+    try:
+        root_id, cid, db_path, handoffs_dir, lang = _resolve_ledger_context(args)
+        is_zh = lang == "zh-CN"
+        eff_cwd = args.cwd or os.getcwd()
+        ledger = get_task_ledger(root_id, db_path=db_path, handoffs_dir=handoffs_dir)
+        if ledger is None:
+            raise ValueError(f"task_ledger_not_found:{root_id}")
+
+        live_bp = collect_breakpoint_fingerprint(cwd=eff_cwd, ledger=ledger, cid=cid)
+        stored_bp = ledger.get("breakpoint") if isinstance(ledger.get("breakpoint"), dict) else {}
+        drift = diff_breakpoint_fingerprints(stored_bp, live_bp)
+
+        base_cwd = pathlib.Path(eff_cwd)
+        checked_paths: list[dict[str, Any]] = []
+        for raw_p in args.check_path or []:
+            p = pathlib.Path(raw_p)
+            resolved = p if p.is_absolute() else (base_cwd / p)
+            exists = resolved.exists()
+            checked_paths.append({
+                "path": raw_p,
+                "exists": exists,
+                "is_file": resolved.is_file() if exists else False,
+                "is_dir": resolved.is_dir() if exists else False,
+                "size": resolved.stat().st_size if (exists and resolved.is_file()) else None,
+            })
+
+        pending_checks = [
+            ck
+            for ck in (ledger.get("idempotency_checks") or [])
+            if isinstance(ck, dict) and str(ck.get("status") or "").lower() in ("pending", "needed")
+        ]
+        unfinished_items = [
+            it
+            for it in (ledger.get("items") or [])
+            if isinstance(it, dict) and str(it.get("status") or "pending").lower() not in ("done", "skipped")
+        ]
+
+        recommended: list[str] = []
+        if drift.get("has_drift"):
+            recommended.append(
+                f"检测到工作区状态漂移（{drift.get('summary')}），修改前请先核对本地 diff/git log。"
+                if is_zh
+                else f"Workspace drift detected ({drift.get('summary')}); inspect local diff/git log before mutating."
+            )
+        elif drift.get("has_stored"):
+            recommended.append(
+                "工作区与交接前断点指纹一致，未检测到外部漂移。"
+                if is_zh
+                else "Workspace matches the stored pre-rollover breakpoint with no external drift detected."
+            )
+        for ck in pending_checks:
+            recommended.append(
+                f"核验待确认幂等项 `{ck.get('id')}`：{ck.get('action')}"
+                if is_zh
+                else f"Verify pending idempotency check `{ck.get('id')}`: {ck.get('action')}"
+            )
+        missing_paths = [pc["path"] for pc in checked_paths if not pc["exists"]]
+        if missing_paths:
+            recommended.append(
+                f"以下检查路径不存在：{', '.join(missing_paths)}"
+                if is_zh
+                else f"Checked path(s) missing: {', '.join(missing_paths)}"
+            )
+        if unfinished_items:
+            first_u = unfinished_items[0]
+            recommended.append(
+                f"核验完成后继续执行未完成项 `{first_u.get('id')}`（{first_u.get('title')}）。"
+                if is_zh
+                else f"After verification, resume unfinished item `{first_u.get('id')}` ({first_u.get('title')})."
+            )
+
+        _emit_ledger_json({
+            "ok": True,
+            "action": "verify",
+            "read_only": True,
+            "exists": True,
+            "root_lineage_id": root_id,
+            "execution_mode": ledger.get("execution_mode"),
+            "revision": ledger.get("revision"),
+            "stored_breakpoint": stored_bp,
+            "live_breakpoint": live_bp,
+            "drift": drift,
+            "checked_paths": checked_paths,
+            "path_checks": checked_paths,
+            "pending_idempotency_checks": pending_checks,
+            "unfinished_items": unfinished_items,
+            "summary": ledger.get("summary") or {},
+            "recommended_step0_actions": recommended,
+        })
+        return 0
+    except Exception as exc:
+        return _handle_ledger_exception(exc, root_id)
+
+
+def cmd_ledger_reset_stall(args: argparse.Namespace) -> int:
+    root_id: str | None = None
+    try:
+        root_id, cid, db_path, handoffs_dir, _ = _resolve_ledger_context(args)
+        ledger = reset_task_ledger_stall(root_id, db_path=db_path, handoffs_dir=handoffs_dir)
+        ctx_state_cleared = False
+        ctx_state_path_str: str | None = None
+        if args.also_clear_ctx_state and cid:
+            eff_brain = pathlib.Path(args.brain_root) if args.brain_root else get_brain_root()
+            ctx_path = eff_brain / cid / "scratch" / "ctx_state.json"
+            ctx_state_path_str = str(ctx_path)
+            if ctx_path.is_file():
+                def _clear_stall(st: dict[str, Any]) -> None:
+                    st["stall_continue_count"] = 0
+                    st["stall_continue_ledger_rev"] = ledger.get("revision")
+                    st["stall_continue_user_step"] = None
+                    st["stall_continue_total_in_gen"] = 0
+                    st["stall_continue_last_ts"] = None
+                    st["updated_at"] = now_iso()
+
+                mutate_state_atomic(ctx_path, _clear_stall)
+                ctx_state_cleared = True
+
+        out: dict[str, Any] = {
+            "ok": True,
+            "action": "reset-stall",
+            "root_lineage_id": ledger["root_lineage_id"],
+            "revision": ledger["revision"],
+            "stall_state": ledger.get("stall_state"),
+            "ctx_state_cleared": ctx_state_cleared,
+            "ctx_state_path": ctx_state_path_str,
+            "ledger": ledger,
+        }
+        if ledger.get("mirror_warning"):
+            out["mirror_warning"] = ledger["mirror_warning"]
+        _emit_ledger_json(out)
+        return 0
+    except Exception as exc:
+        return _handle_ledger_exception(exc, root_id)
+
+
 def main() -> int:
     lang_parent = argparse.ArgumentParser(add_help=False)
     lang_parent.add_argument(
@@ -1952,7 +3034,7 @@ def main() -> int:
         help="Runtime prompt/output language (en or zh-CN; overrides AGY_CTX_LANG and thresholds.json)",
     )
 
-    ap = argparse.ArgumentParser(description="Helper for Antigravity session monitoring and auto-handoff (V2.1).")
+    ap = argparse.ArgumentParser(description="Helper for Antigravity session monitoring, auto-handoff, anti-stall, and task ledgers (V2.2).")
     ap.add_argument(
         "--lang",
         dest="_top_lang",
@@ -2024,6 +3106,10 @@ def main() -> int:
     p_mk.add_argument("--ctx", type=int, help="Context token count recorded alongside --force-injected")
     p_mk.add_argument("--nudge-step", type=int)
     p_mk.add_argument("--reset-nudges", action="store_true")
+    p_mk.add_argument("--stall-nudge-step", type=int, help="Record an outer stall nudge at step and increment consecutive_stall_nudges")
+    p_mk.add_argument("--stall-nudge-rev", type=int, help="Explicit Task Ledger revision snapshot recorded with --stall-nudge-step")
+    p_mk.add_argument("--reset-stall-nudges", action="store_true", help="Reset outer stall-nudge tracking fields (applied before --stall-nudge-step)")
+    p_mk.add_argument("--db", help="Optional lineage.sqlite path")
     p_mk.set_defaults(func=cmd_mark)
 
     p_su = sub.add_parser("self-update", parents=[lang_parent], help="Record successor monitor conversation_id, role flag, and lineage")
@@ -2042,11 +3128,19 @@ def main() -> int:
     p_ph.add_argument("--db", help="Optional lineage.sqlite path")
     p_ph.set_defaults(func=cmd_prepare_handoff)
 
-    p_bp = sub.add_parser("build-prompt", parents=[lang_parent], help="Validate doc, inject YAML metadata/ancestors, assemble runtime anchors & voice clause into prompt file")
+    p_psn = sub.add_parser("prepare-stall-nudge", parents=[lang_parent], help="Validate active autonomous ledger, compute recovery streak, and render stall-recovery Template A/B")
+    p_psn.add_argument("--state", required=True)
+    p_psn.add_argument("slot")
+    p_psn.add_argument("--delivery-mode", choices=["send_message", "windows_mcp"])
+    p_psn.add_argument("--db", help="Optional lineage.sqlite path")
+    p_psn.set_defaults(func=cmd_prepare_stall_nudge)
+
+    p_bp = sub.add_parser("build-prompt", parents=[lang_parent], help="Validate doc, inject YAML metadata/ancestors, assemble P0/contract/Step-0/runtime anchors into prompt file")
     p_bp.add_argument("--state", required=True)
     p_bp.add_argument("slot")
     p_bp.add_argument("--out", required=True, help="Output path for assembled opening prompt file")
     p_bp.add_argument("--handoff-doc", help="Optional explicit handoff .md path")
+    p_bp.add_argument("--cwd", default=None, help="Optional workspace dir for live git breakpoint capture (omitting reuses stored ledger breakpoint)")
     p_bp.add_argument("--db", help="Optional lineage.sqlite path")
     p_bp.set_defaults(func=cmd_build_prompt)
 
@@ -2068,6 +3162,69 @@ def main() -> int:
     p_sp.add_argument("--no-pin-switch", action="store_true")
     p_sp.add_argument("--db", help="Optional lineage.sqlite path")
     p_sp.set_defaults(func=cmd_spawn)
+
+    # Phase 3 Pillar 2: Outer `ledger` subcommand group (unambiguous named options, parity with task_ledger.py)
+    ledger_common = argparse.ArgumentParser(add_help=False)
+    ledger_common.add_argument("--state", default=None, help="Optional monitor-state.json path (use with --slot)")
+    ledger_common.add_argument("--slot", default=None, help="Optional slot name in --state to auto-resolve cid & root_lineage_id")
+    ledger_common.add_argument("--cid", default=None, help="Conversation ID (defaults to ANTIGRAVITY_CONVERSATION_ID)")
+    ledger_common.add_argument("--root-lineage-id", default=None, help="Explicit root_lineage_id")
+    ledger_common.add_argument("--db", default=None, help="Optional lineage.sqlite path")
+    ledger_common.add_argument("--handoffs-dir", default=None, help="Optional handoffs mirror root directory")
+
+    p_lg = sub.add_parser("ledger", help="Manage externalized Task Ledgers (init, update, show, verify, reset-stall)")
+    p_lg.add_argument("--state", dest="_ledger_state", default=None)
+    p_lg.add_argument("--slot", dest="_ledger_slot", default=None)
+    p_lg.add_argument("--cid", dest="_ledger_cid", default=None)
+    p_lg.add_argument("--root-lineage-id", dest="_ledger_root_lineage_id", default=None)
+    p_lg.add_argument("--db", dest="_ledger_db", default=None)
+    p_lg.add_argument("--handoffs-dir", dest="_ledger_handoffs_dir", default=None)
+    p_lg.add_argument("--lang", dest="_ledger_lang", default=None)
+    lg_sub = p_lg.add_subparsers(dest="ledger_cmd", required=True)
+
+    p_lg_init = lg_sub.add_parser("init", parents=[lang_parent, ledger_common], help="Create or overwrite a Task Ledger")
+    p_lg_init.add_argument("--goal", required=True, help="High-level goal")
+    p_lg_init.add_argument("--mode", default="autonomous", help="Execution mode: autonomous|awaiting_user|paused|completed")
+    p_lg_init.add_argument("--item", action="append", help="Task item '<id>:<title>' or JSON object (repeatable)")
+    p_lg_init.add_argument("--items-file", help="Path to JSON file containing task items")
+    p_lg_init.add_argument("--criterion", action="append", help="Acceptance criterion (repeatable)")
+    p_lg_init.add_argument("--idempotency-check", action="append", help="Idempotency check '<id>:<action>' or JSON object (repeatable)")
+    p_lg_init.add_argument("--capture-breakpoint", action="store_true", help="Capture read-only git/workspace breakpoint")
+    p_lg_init.add_argument("--cwd", help="Workspace directory for --capture-breakpoint (defaults to current working directory)")
+    p_lg_init.add_argument("--overwrite", action="store_true", help="Overwrite an existing Task Ledger (bumps revision)")
+    p_lg_init.add_argument("--force-complete", action="store_true", help="Allow --mode completed even if unfinished items exist")
+    p_lg_init.set_defaults(func=cmd_ledger_init)
+
+    p_lg_upd = lg_sub.add_parser("update", parents=[lang_parent, ledger_common], help="Atomically update a Task Ledger")
+    p_lg_upd.add_argument("--expected-revision", type=int, help="Optimistic CAS expected revision")
+    p_lg_upd.add_argument("--goal", help="Updated goal")
+    p_lg_upd.add_argument("--mode", help="Updated execution_mode: autonomous|awaiting_user|paused|completed")
+    p_lg_upd.add_argument("--force-complete", action="store_true", help="Allow --mode completed despite unfinished items")
+    p_lg_upd.add_argument("--add-item", action="append", help="Add task item '<id>:<title>' or JSON object (repeatable)")
+    p_lg_upd.add_argument("--set-status", action="append", help="Update item status '<id>=<status>' (repeatable)")
+    p_lg_upd.add_argument("--evidence", action="append", help="Set item evidence '<id>=<text>' (repeatable)")
+    p_lg_upd.add_argument("--dod", action="append", help="Set item DoD '<id>=<text>' (repeatable)")
+    p_lg_upd.add_argument("--current-item", help="Set active current_item_id")
+    p_lg_upd.add_argument("--criterion", action="append", help="Replace acceptance criteria list (repeatable)")
+    p_lg_upd.add_argument("--add-idempotency-check", action="append", help="Add idempotency check '<id>:<action>' or JSON (repeatable)")
+    p_lg_upd.add_argument("--set-check-status", action="append", help="Update idempotency check status '<id>=<status>' (repeatable)")
+    p_lg_upd.add_argument("--capture-breakpoint", action="store_true", help="Capture read-only git/workspace breakpoint")
+    p_lg_upd.add_argument("--cwd", help="Workspace directory for --capture-breakpoint")
+    p_lg_upd.set_defaults(func=cmd_ledger_update)
+
+    p_lg_show = lg_sub.add_parser("show", parents=[lang_parent, ledger_common], help="Show a Task Ledger")
+    p_lg_show.add_argument("--format", default="json", help="Output format: json|markdown (default: json)")
+    p_lg_show.set_defaults(func=cmd_ledger_show)
+
+    p_lg_ver = lg_sub.add_parser("verify", parents=[lang_parent, ledger_common], help="Read-only breakpoint drift and Step-0 verification")
+    p_lg_ver.add_argument("--cwd", help="Workspace directory to inspect (defaults to current working directory)")
+    p_lg_ver.add_argument("--check-path", action="append", help="Read-only path existence check (repeatable)")
+    p_lg_ver.set_defaults(func=cmd_ledger_verify)
+
+    p_lg_rst = lg_sub.add_parser("reset-stall", parents=[lang_parent, ledger_common], help="Reset stall counters without bumping revision")
+    p_lg_rst.add_argument("--also-clear-ctx-state", action="store_true", help="Also clear stall_continue_* counters in ctx_state.json")
+    p_lg_rst.add_argument("--brain-root", help="Optional Antigravity brain root override")
+    p_lg_rst.set_defaults(func=cmd_ledger_reset_stall)
 
     args = ap.parse_args()
     return args.func(args)

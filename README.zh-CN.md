@@ -6,25 +6,34 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE)
 [![Python 3.10+ Stdlib Only](https://img.shields.io/badge/Python-3.10%2B%20Stdlib%20Only-green.svg)](#快速安装)
 
-> Dual-layer context lifecycle management, transactional zero-focus-steal session rollover, and on-demand multi-generation transcript search for **Google Antigravity** — pure Python 3 standard library, zero external dependencies.
+> Dual-layer context lifecycle management, cross-generation Task Ledgers, bounded anti-stall supervision, breakpoint idempotency, transactional zero-focus-steal session rollover, and on-demand multi-generation transcript search for **Google Antigravity** — pure Python 3 standard library, zero external dependencies.
 
-面向 **Google Antigravity** 的双层上下文交接与跨代会话续接方案：通过**内层语义断点免抢鼠键自动换窗（C-Lite 插件）+ 外层零 Token 后台兜底（V2.1 哨兵）+ SQLite WAL 三阶段 CAS 租约锁 + 跨代原始日志按需检索**，在不破坏前缀缓存（Prompt Cache）的前提下，让长程开发任务稳定跨越多代上下文窗口。
+面向 **Google Antigravity** 的双层上下文交接与跨代会话续接方案：通过**内层三事件 fail-open 插件（`agy-context-handoff` C-Lite V2.2）+ 外层零 Token 后台哨兵（`session-handoff-monitor` V2.2）+ SQLite WAL 血缘、任务台账与三阶段 CAS 租约锁 + 跨代原始日志按需检索**，在不破坏前缀缓存（Prompt Cache）、不遗漏未回复提问、不中途停顿、不重复写入副作用且不抢占鼠键的前提下，让长程开发任务稳定跨越多代上下文窗口。
 
 ---
 
 ## 核心特性
 
-- **双事件 fail-open 轻量插件（`agy-context-handoff`）**：
-  - 仅注册 `PreInvocation` 与 `PostInvocation`（零 `PreToolUse`、零 `SessionStart`，彻底规避 `{}` fail-closed 误拦截）；
-  - 子代理/Swarm Worker（`rootConversationId != conversationId`）、监控会话（`monitor_role.flag`）以及 `< 200 KB` 日常短对话直接短路退出；
+- **三事件 fail-open 轻量插件（`agy-context-handoff` V2.2）**：
+  - 仅注册 `PreInvocation`、`PostInvocation` 与 `Stop`（零 `PreToolUse`、零 `PostToolUse`、零 `SessionStart`，彻底规避 `PreToolUse` `{}` fail-closed 误拦截）；
+  - 子代理/Swarm Worker（`rootConversationId != conversationId`）、监控会话（`monitor_role.flag`）以及 `< 200 KB` 日常短对话直接短路退出；无任务台账会话的 `Stop` 直接短路返回 `{}`，**零建库、零写 `ctx_state.json`**；
   - 离散两档预算提醒（每代正常至多注入两次），遇到活跃 Swarm 或 Orchestrator 只读规划轮（`in_plan_mode`）时先收敛清理，不输出矛盾指令。
-- **免抢鼠键事务型换窗（`agy_new_context.py`）**：
-  - 经 `run_command` 走本地 `ConversationService` HTTP API 完成续建、模型保真、置顶切换，不动物理鼠标键盘、锁屏可用；
-  - 自动校验中英文六项交接文档、写入统一 `handoff_schema: "2.1"` YAML 元数据、完整祖先清单以及 4,000 字符封顶的结构化运行锚点（永久保留 Gen-0 初始目标与近期实质约束）；
-  - 提交后 `PostInvocation` 自动终止旧循环并在旧会话末尾渲染可点击的新会话跳转卡片 `[标题](conversation://<new_cid>)`；人工回到旧会话发新消息时自动标为 `revisited` 放行只读追问并默认阻止误分叉（需显式 `--allow-branch`）。
-- **三阶段 CAS 租约锁与外层零 Token 兜底（`session-handoff-monitor` V2.1）**：
-  - 内外层共享单库 `~/.gemini/config/plugin-data/agy-context-handoff/lineage.sqlite`（WAL 模式、`BEGIN IMMEDIATE` 原子锁：`preparing (60s + PID)` -> `created` -> `committed`），彻底消除并发双开与崩溃重复建窗；
-  - 外层每 30 秒零 Token 轮询：感知内层换窗自动避让与 `SLOT_ADOPT` 传递追平；遇到 Terminal Sandbox 拦截、模型拖延或 429/硬配额异常时自动兜底恢复。
+- **未回复用户问题与最新意图连续性（V2.2 支柱 1）**：
+  - 当 T1/T2 提醒触发且检测到用户最新提问、暂停/纠偏或未响应指令时，`PreInvocation` 自动追加 **优先回应 / 问题保留提醒**；
+  - 换窗时（`agy_new_context.py` 与 `handoff_helper.py build-prompt` 共用 `detect_pending_user_turn`）自动忽略换窗杂务轮，将 `[P0 待优先响应的用户最新消息 — 请最先处理]`（`<= 1,100` 字符，35%/65% 首尾截断保住长报错后的真实提问）**置顶于 `opening_prompt` 之上**，确保续篇第一时间先回答用户。
+- **外置机器可读任务台账与 DoD（V2.2 支柱 2）**：
+  - 在 `lineage.sqlite` 中通过 `task_ledgers` 表持久化 `goal`、`execution_mode`（`autonomous | awaiting_user | paused | completed`）、单调 `revision`（`--expected-revision` 乐观锁 + 防空刷）、`items`、`acceptance_criteria`、`idempotency_checks`、`breakpoint` 与 `stall_state`，并通过 `.task_ledger.json.lock` 串行原子镜像至 `<handoffs_dir>/<root_lineage_id>/task_ledger.json`；
+  - 内层 `scripts/task_ledger.py` 与外层 `handoff_helper.py ledger` 共享同一套语义（`init` / `update` / `show` / `verify` / `reset-stall`）；
+  - 内置**完成门禁**（存在未完成非跳过项时拒绝 `--mode completed`，除非显式 `--force-complete`）与**权威 `execution_mode` 执行契约调和**，杜绝手写提示词误停自治任务或越权破坏 `awaiting_user`/`paused`。
+- **内外双层有界防停顿监管（V2.2 支柱 3）**：
+  - **内层 `Stop` Hook**：7 道 fail-open 门禁在自治台账仍有可执行项且过早停轮时有界续推，并针对实测捕获的 `continuationActive=false` 平台怪癖实施多层防循环上限（无 `revision` 推进最多续推 `2` 次 + `strict=True` 原子写盘 `ctx_state.json`，单轮 `executionNum < 4`，单代 `<= 8`）；
+  - **外层 `sentinel.py` `TASK_STALLED_IDLE`**：按 `90s -> 180s -> 300s` 退避最多续推 3 次（台账 `revision` 推进或新人工 `USER_INPUT` 自动清零，绝不被 `[stall-nudge:...]` 重置），配合 `handoff_helper.py prepare-stall-nudge` 下发恢复指令；
+  - 双层均严格否决 `USER_CANCELED`、后台 `run_command`/`schedule` 等待（`fullyIdle != true` / `has_pending_background_task`）、手动 `/handoff`、`ask_question`、Orchestrator `in_plan_mode`、活跃 Swarm/子代理、终端/配额报错与活跃交接锁。
+- **跨代断点幂等核验与 Step-0 写前检查（V2.2 支柱 4）**：
+  - 换窗自动采集只读且兼容 Windows UTF-8/中文文件名的 Git 断点指纹（`GIT_OPTIONAL_LOCKS=0`、`-c core.quotePath=false`、仅保留 `cwd_basename`、`<= 10` 条脏路径 + `dirty_count`，零密钥与个人路径；外层 `build-prompt` 默认跨项目 CWD 安全），注入跨 Shell 可移植的 `[Step-0 写前幂等核验]`（`task_ledger.py verify --root-lineage-id "<root_lineage_id>"`），并按优先级预算生成 `<= 4,000` 字符的 `RUNTIME_ANCHOR`（彻底杜绝 Gen-2->Gen-3 指令泄漏）。
+- **免抢鼠键事务型换窗与三阶段 CAS 租约锁**：
+  - `agy_new_context.py` 经 `run_command` 调本地 `ConversationService` HTTP API 完成续建、模型保真、置顶切换与六项交接文档归档（`handoff_schema: "2.1"` + 祖先链），锁屏可用；提交后 `PostInvocation` 停旧循环并经 `metadata.user_markdown` 渲染跳转卡 `[标题](conversation://<new_cid>)`（绝不用 `errorMessage`）；
+  - 共享 `lineage.sqlite`（`preparing (60s + PID)` -> `created` -> `committed`）协同内外层完成 `SLOT_ADOPT` 传递追平、锁避让、429 退避与周硬配额区分以及旧代回访/防误分叉保护。
 - **跨代原始日志按需回查（`search_lineage.py`）**：
   - 零常驻进程，直接流式检索整条血缘链所有祖先的合并日志 `transcript_full.jsonl`（天然支持 `<3` 字中文与正则，不依赖按 100 KiB 切分的 `chunks/*.jsonl`），支持按步号精确回读并按字符预算截断。
 - **默认英文 + 简体中文可选（`en` / `zh-CN`）**：
@@ -37,28 +46,31 @@
 
 ```mermaid
 flowchart TB
-    subgraph Inner["内层 · agy-context-handoff 插件（语义断点主动换窗）"]
-        H1["PreInvocation Hook: 短路豁免 + T1/T2 离散提醒 + 回访分流"]
-        CLI["agy_new_context.py: 硬门禁 -> 六项校验 -> CreateConversation -> 置顶"]
+    subgraph Inner["内层 · agy-context-handoff 插件 V2.2"]
+        H1["PreInvocation Hook: 豁免短路 + T1/T2 + 优先回应 + 回访分流"]
+        CLI["agy_new_context.py 与 task_ledger.py: 门禁 -> P0/契约/断点 -> CreateConversation"]
         H2["PostInvocation Hook: 见 handed_off.lock 停旧循环 + 渲染跳转卡"]
+        H3["Stop Hook: 7 道门禁有界防停顿 + USER_CANCELED/后台任务否决"]
         H1 --> CLI --> H2
+        H2 --> H3
     end
 
     subgraph Shared["共享状态总线（纯标准库 SQLite WAL）"]
-        DB["lineage.sqlite: 谱系表 + 3 阶段 CAS 租约锁"]
-        DOC["handoffs/root/genN.md: YAML 2.1 + 祖先链 + 结构化根锚点"]
+        DB["lineage.sqlite: 谱系表 + 3 阶段 CAS 租约锁 + task_ledgers"]
+        DOC["handoffs/root/: genN.md + task_ledger.json + <=4000 字符运行锚点"]
         SRCH["search_lineage.py: 按需流式回查全量祖先 transcript_full.jsonl"]
         DOC --> SRCH
     end
 
-    subgraph Outer["外层 · session-handoff-monitor V2.1（零 Token 后台兜底）"]
-        SENT["sentinel.py: 每 30s 轮询 · 锁避让 · 兜底触发 · 硬强注"]
+    subgraph Outer["外层 · session-handoff-monitor V2.2（零 Token）"]
+        SENT["sentinel.py: 每 30s 轮询 · 锁避让 · 450k/512k 兜底 · TASK_STALLED_IDLE"]
         ADOPT["SLOT_ADOPT: 感知内层提交自动追平新代 CID"]
-        HELP["handoff_helper.py: 兜底 /handoff · 429/配额恢复 · 监控自续命"]
+        HELP["handoff_helper.py: prepare-handoff · prepare-stall-nudge · ledger · build-prompt · spawn"]
         SENT --> ADOPT --> HELP
     end
 
     CLI <--> DB
+    H3 <--> DB
     CLI --> DOC
     DB <--> SENT
     DB --> ADOPT
@@ -138,7 +150,7 @@ cp -R ./agy-context-handoff ~/.gemini/config/plugins/agy-context-handoff
 
 ### 2. 安装外层零 Token 监控技能 `session-handoff-monitor`（可选兜底）
 
-如需通宵无人值守监控、多会话统一监管、429 异常自愈与 450k/512k 兜底：
+如需通宵无人值守监控、多会话统一监管、`TASK_STALLED_IDLE` 防停顿恢复、429 异常自愈与 450k/512k 兜底：
 
 **Windows (PowerShell):**
 ```powershell
@@ -154,6 +166,27 @@ cp -R ./session-handoff-monitor ~/.gemini/config/skills/session-handoff-monitor
 ---
 
 ## 常用 CLI 示例
+
+### 跨代任务台账与只读 Step-0 核验
+
+```bash
+# 为当前会话血缘初始化任务台账
+python -X utf8 ~/.gemini/config/plugins/agy-context-handoff/scripts/task_ledger.py init \
+  --goal "完成迁移升级" --mode autonomous \
+  --item "T1:实现核心模块" --item "T2:运行测试套件" --capture-breakpoint
+
+# 带乐观锁版本号更新条目状态与验证证据
+python -X utf8 ~/.gemini/config/plugins/agy-context-handoff/scripts/task_ledger.py update \
+  --expected-revision 1 --set-status T1=done --evidence "T1=全部测试通过"
+
+# 换窗后执行只读 Step-0 断点漂移与幂等核验
+python -X utf8 ~/.gemini/config/plugins/agy-context-handoff/scripts/task_ledger.py verify \
+  --root-lineage-id "<root_lineage_id>"
+
+# 从外层监控 CLI 按槽位查看同一份任务台账
+python -X utf8 ~/.gemini/config/skills/session-handoff-monitor/scripts/handoff_helper.py ledger show \
+  --state "<monitor-state.json>" --slot "<slot_name>" --format markdown
+```
 
 ### 跨代原始日志检索与精确回读
 
@@ -184,42 +217,45 @@ python -X utf8 ~/.gemini/config/plugins/agy-context-handoff/scripts/agy_new_cont
 .
 ├── README.md                          # 英文主文档（默认）
 ├── README.zh-CN.md                    # 简体中文文档
-├── agy-context-handoff/               # 内层 C-Lite 插件（复制到 ~/.gemini/config/plugins/）
+├── agy-context-handoff/               # 内层 C-Lite V2.2 插件（复制到 ~/.gemini/config/plugins/）
 │   ├── plugin.json                    # 官方白名单字段插件清单
-│   ├── hooks.json                     # 双事件 Hook（仅 PreInvocation + PostInvocation）
+│   ├── hooks.json                     # 三事件 Hook（仅 PreInvocation + PostInvocation + Stop）
 │   ├── README.md / README.zh-CN.md    # 插件说明（英文默认 + 简体中文）
-│   ├── hooks/hook_entry.py            # fail-open 感知、提醒与回访分流入口
+│   ├── hooks/hook_entry.py            # fail-open 预算提醒、优先回应、跳转卡、回访与 Stop 防停顿入口
 │   ├── scripts/
 │   │   ├── _common.py                 # 共享核心（与外层技能严格 SHA-256 同步）
-│   │   ├── lineage_db.py              # SQLite WAL 血缘表与 3 阶段 CAS 租约锁
+│   │   ├── lineage_db.py              # SQLite WAL 血缘表、task_ledgers 与 3 阶段 CAS 租约锁
 │   │   ├── agy_new_context.py         # 事务型内层换窗器 CLI
+│   │   ├── task_ledger.py             # 跨代任务台账与只读 Step-0 核验 CLI
 │   │   └── search_lineage.py          # 跨代原始日志流式检索与按步精读 CLI
 │   └── skills/context-handoff/SKILL.md
-├── session-handoff-monitor/           # 外层 V2.1 零 Token 监控技能（复制到 ~/.gemini/config/skills/）
+├── session-handoff-monitor/           # 外层 V2.2 零 Token 监控技能（复制到 ~/.gemini/config/skills/）
 │   ├── SKILL.md
 │   ├── config/models.json             # 可扩展 UI 模型名 <-> API ID 映射表
 │   └── scripts/
 │       ├── _common.py
 │       ├── lineage_db.py
-│       ├── sentinel.py                # 零 Token 后台轮询哨兵
-│       └── handoff_helper.py          # 状态管理、模板渲染、锚点组装与续建 CLI
+│       ├── sentinel.py                # 零 Token 后台轮询哨兵（含 TASK_STALLED_IDLE）
+│       └── handoff_helper.py          # 状态、模板、防停顿、台账、锚点组装与续建 CLI
 ├── docs/
-│   ├── phase0_verification_report.md        # Antigravity 运行时边界实测报告（英文默认）
-│   └── phase0_verification_report.zh-CN.md  # Antigravity 运行时边界实测报告（简体中文）
+│   ├── phase0_verification_report.md        # Phase 0 + Phase 3 平台边界实测报告（英文默认）
+│   └── phase0_verification_report.zh-CN.md  # Phase 0 + Phase 3 平台边界实测报告（简体中文）
 ├── tests/
 │   ├── test_phase1_suite.py           # Phase 1 外层与共享核心隔离测试套件
-│   └── test_phase2_suite.py           # Phase 2 插件、Hook、跨代检索与合规测试套件
-└── .github/workflows/ci.yml           # Windows + Ubuntu 双平台自动 CI
+│   ├── test_phase2_suite.py           # Phase 2 插件、Hook、跨代检索与合规测试套件
+│   └── test_phase3_suite.py           # Phase 3 意图连续性、任务台账、防停顿与断点核验测试套件
+└── .github/workflows/ci.yml           # Windows + Ubuntu 双平台自动 CI（Phase 1 / 2 / 3）
 ```
 
 ---
 
 ## 已知平台边界与维护说明
 
-1. **Hook 冷启动开销**：Windows 下每轮模型调用会同步执行两次 Python Hook（`PreInvocation` + `PostInvocation`，合计约 `160–300 ms`/轮）。
-2. **Orchestrator 续建粒度**：API `CreateConversation` 会保留 `gemini-pro-orchestrator*` 模型 ID，但接口无 `mode` 参数，新建会话默认以非 Plan 执行态启动；如强依赖 UI 的 Plan-Execute 审批流，请在续篇 UI 中手动开启 Plan mode。
-3. **Terminal Sandbox 优雅降级**：若本机开启了确定性拦截本地回环端口的 Terminal Sandbox，`agy_new_context.py` 会标记 `sandbox_blocked=true` 并平滑交由外层监控兜底（绝不申请 `BypassSandbox`）。
-4. **共享核心同步**：`config/models.json`、`scripts/_common.py`、`scripts/lineage_db.py` 在 `agy-context-handoff/` 与 `session-handoff-monitor/` 中保持 100% 字节一致，修改时请同步两端并通过测试套件的 SHA-256 校验。
+1. **Hook 冷启动开销**：Windows 下每轮模型调用会同步执行两次 Python Hook（`PreInvocation` + `PostInvocation`，合计约 `160–300 ms`/轮）；`Stop` 仅在整轮执行循环结束时触发一次（零逐工具开销，且无台账会话立即短路）。
+2. **`Stop` Hook `continuationActive=false` 怪癖**：在 `agy.exe 1.5.25` 隔离实测中确认 `Stop` 对 `{}` 与 0 字节输出均 fail-open、`executionNum` 从 `0` 起始，且续跑后第 2 次 `Stop` 中 `continuationActive` 仍保持 `false`。`hook_entry.py` 采用 `ctx_state.json` 持久计数 + `executionNum` + 单代上限多层防循环（详见 [docs/phase0_verification_report.zh-CN.md](./docs/phase0_verification_report.zh-CN.md) §7）。
+3. **Orchestrator 续建粒度**：API `CreateConversation` 会保留 `gemini-pro-orchestrator*` 模型 ID，但接口无 `mode` 参数，新建会话默认以非 Plan 执行态启动；如强依赖 UI 的 Plan-Execute 审批流，请在续篇 UI 中手动开启 Plan mode。
+4. **Terminal Sandbox 优雅降级**：若本机开启了确定性拦截本地回环端口的 Terminal Sandbox，`agy_new_context.py` 会标记 `sandbox_blocked=true` 并平滑交由外层监控兜底（绝不申请 `BypassSandbox`）。
+5. **共享核心同步**：`config/models.json`、`scripts/_common.py`、`scripts/lineage_db.py` 在 `agy-context-handoff/` 与 `session-handoff-monitor/` 中保持 100% 字节一致，修改时请同步两端并通过测试套件的 SHA-256 校验。
 
 ---
 
@@ -230,6 +266,7 @@ python -X utf8 ~/.gemini/config/plugins/agy-context-handoff/scripts/agy_new_cont
 ```bash
 PYTHONDONTWRITEBYTECODE=1 python -X utf8 -B -W error::ResourceWarning tests/test_phase1_suite.py
 PYTHONDONTWRITEBYTECODE=1 python -X utf8 -B -W error::ResourceWarning tests/test_phase2_suite.py
+PYTHONDONTWRITEBYTECODE=1 python -X utf8 -B -W error::ResourceWarning tests/test_phase3_suite.py
 ```
 
 如需在本机对某条真实本地会话额外运行只读冒烟检查，可显式设置环境变量 `AGY_SMOKE_TEST_CID=<conversation_id>`。

@@ -32,3 +32,6 @@ jobs:
 
       - name: Run Phase 2 test suite (including SHA-256 sync & privacy hygiene)
         run: python -X utf8 -B -W error::ResourceWarning tests/test_phase2_suite.py
+
+      - name: Run Phase 3 test suite (intent, task ledger, anti-stall & breakpoint continuity)
+        run: python -X utf8 -B -W error::ResourceWarning tests/test_phase3_suite.py
