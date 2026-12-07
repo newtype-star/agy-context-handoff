@@ -1,0 +1,169 @@
+{
+  "schema_version": "2.1",
+  "default_fallback": "gemini-4-carbon-high",
+  "orchestrator_notes": {
+    "phase0_verification_4": "Phase 0 isolated probe (hub-2.38.0) verified that ConversationService/CreateConversation accepts model='gemini-pro-orchestrator' and 'gemini-pro-orchestrator-neon' (HTTP 200) and retains the requested Orchestrator model ID in PLANNER_RESPONSE.model without silently downgrading to flash. However, CreateConversation has no 'mode' parameter and does NOT enter UI Plan mode (no <plan_execute_protocol> injection, no 'Plan mode is off' transitions, and no UI Plan-Execute dual-model switching to orchestratorExecutorModel after tool execution; billing semantics were not tested). Users who need the interactive UI Plan-Execute dual-phase protocol must manually toggle Plan mode in the UI.",
+    "custom_orchestrator_detection": "In hub-2.38.0 custom Orchestrator mode, transcript.jsonl may never record a 'gemini-pro-orchestrator*' slug; instead it logs the planner model in PLANNER_RESPONSE plus 'Plan mode is off' / 'Plan mode is on' / '[plan review]' transitions and switches to the executor model after exit_plan_mode. Bidirectional model evidence resolution handles both legacy and custom Orchestrator transcripts."
+  },
+  "known_ids": [
+    "gemini-4-carbon-low",
+    "gemini-4-carbon-medium",
+    "gemini-4-carbon-high",
+    "gemini-4-neon-low",
+    "gemini-4-neon-medium",
+    "gemini-4-neon-high",
+    "gemini-4-neon-xhigh",
+    "gemini-4-hydrogen-low",
+    "gemini-4-hydrogen-medium",
+    "gemini-4-hydrogen-high",
+    "gemini-4-hydrogen-xhigh",
+    "gemini-pro-orchestrator",
+    "gemini-pro-orchestrator-argon",
+    "gemini-pro-orchestrator-neon",
+    "claude-opus-5-5-low",
+    "claude-opus-5-5-medium",
+    "claude-opus-5-5-high",
+    "claude-sonnet-5-5-low",
+    "claude-sonnet-5-5-medium",
+    "claude-sonnet-5-5-high"
+  ],
+  "exact_map": {
+    "orchestrator": "gemini-pro-orchestrator",
+    "orchestrator (carbon)": "gemini-pro-orchestrator",
+    "orchestrator carbon": "gemini-pro-orchestrator",
+    "orchestrator gemini 4 carbon high": "gemini-pro-orchestrator",
+    "orchestrator gemini 4 carbon (high)": "gemini-pro-orchestrator",
+    "orchestrator (argon)": "gemini-pro-orchestrator-argon",
+    "orchestrator argon": "gemini-pro-orchestrator-argon",
+    "orchestrator gemini 4 argon": "gemini-pro-orchestrator-argon",
+    "orchestrator (neon)": "gemini-pro-orchestrator-neon",
+    "orchestrator neon": "gemini-pro-orchestrator-neon",
+    "orchestrator gemini 4 neon": "gemini-pro-orchestrator-neon",
+    "orchestrator gemini 4 neon high": "gemini-pro-orchestrator-neon",
+    "orchestrator gemini 4 neon xhigh": "gemini-pro-orchestrator-neon",
+    "gemini 4 carbon (low)": "gemini-4-carbon-low",
+    "gemini 4 carbon low": "gemini-4-carbon-low",
+    "gemini 4 carbon (medium)": "gemini-4-carbon-medium",
+    "gemini 4 carbon medium": "gemini-4-carbon-medium",
+    "gemini 4 carbon (high)": "gemini-4-carbon-high",
+    "gemini 4 carbon high": "gemini-4-carbon-high",
+    "gemini 4 neon (low)": "gemini-4-neon-low",
+    "gemini 4 neon low": "gemini-4-neon-low",
+    "gemini 4 neon (medium)": "gemini-4-neon-medium",
+    "gemini 4 neon medium": "gemini-4-neon-medium",
+    "gemini 4 neon (high)": "gemini-4-neon-high",
+    "gemini 4 neon high": "gemini-4-neon-high",
+    "gemini 4 neon (xhigh)": "gemini-4-neon-xhigh",
+    "gemini 4 neon xhigh": "gemini-4-neon-xhigh",
+    "gemini 4 neon (extra high)": "gemini-4-neon-xhigh",
+    "gemini 4 neon extra high": "gemini-4-neon-xhigh",
+    "gemini 4 hydrogen (low)": "gemini-4-hydrogen-low",
+    "gemini 4 hydrogen low": "gemini-4-hydrogen-low",
+    "gemini 4 hydrogen (medium)": "gemini-4-hydrogen-medium",
+    "gemini 4 hydrogen medium": "gemini-4-hydrogen-medium",
+    "gemini 4 hydrogen (high)": "gemini-4-hydrogen-high",
+    "gemini 4 hydrogen high": "gemini-4-hydrogen-high",
+    "gemini 4 hydrogen (xhigh)": "gemini-4-hydrogen-xhigh",
+    "gemini 4 hydrogen xhigh": "gemini-4-hydrogen-xhigh",
+    "gemini 4 hydrogen (extra high)": "gemini-4-hydrogen-xhigh",
+    "gemini 4 hydrogen extra high": "gemini-4-hydrogen-xhigh",
+    "claude opus 5.5 (low)": "claude-opus-5-5-low",
+    "claude opus 5.5 low": "claude-opus-5-5-low",
+    "claude opus 5.5 (medium)": "claude-opus-5-5-medium",
+    "claude opus 5.5 medium": "claude-opus-5-5-medium",
+    "claude opus 5.5 (high)": "claude-opus-5-5-high",
+    "claude opus 5.5 high": "claude-opus-5-5-high",
+    "claude sonnet 5.5 (low)": "claude-sonnet-5-5-low",
+    "claude sonnet 5.5 low": "claude-sonnet-5-5-low",
+    "claude sonnet 5.5 (medium)": "claude-sonnet-5-5-medium",
+    "claude sonnet 5.5 medium": "claude-sonnet-5-5-medium",
+    "claude sonnet 5.5 (high)": "claude-sonnet-5-5-high",
+    "claude sonnet 5.5 high": "claude-sonnet-5-5-high"
+  },
+  "patterns": [
+    {
+      "regex": "\\borchestrator\\b.*\\bneon\\b",
+      "model": "gemini-pro-orchestrator-neon"
+    },
+    {
+      "regex": "\\borchestrator\\b.*\\bargon\\b",
+      "model": "gemini-pro-orchestrator-argon"
+    },
+    {
+      "regex": "\\borchestrator\\b.*\\bcarbon\\b",
+      "model": "gemini-pro-orchestrator"
+    },
+    {
+      "regex": "\\borchestrator\\b",
+      "model": "gemini-pro-orchestrator"
+    },
+    {
+      "regex": "\\bneon\\b.*(?:\\bxhigh\\b|\\bextra\\s+high\\b)",
+      "model": "gemini-4-neon-xhigh"
+    },
+    {
+      "regex": "\\bneon\\b.*\\bhigh\\b",
+      "model": "gemini-4-neon-high"
+    },
+    {
+      "regex": "\\bneon\\b.*\\bmedium\\b",
+      "model": "gemini-4-neon-medium"
+    },
+    {
+      "regex": "\\bneon\\b.*\\blow\\b",
+      "model": "gemini-4-neon-low"
+    },
+    {
+      "regex": "\\bcarbon\\b.*\\bhigh\\b",
+      "model": "gemini-4-carbon-high"
+    },
+    {
+      "regex": "\\bcarbon\\b.*\\bmedium\\b",
+      "model": "gemini-4-carbon-medium"
+    },
+    {
+      "regex": "\\bcarbon\\b.*\\blow\\b",
+      "model": "gemini-4-carbon-low"
+    },
+    {
+      "regex": "\\bhydrogen\\b.*(?:\\bxhigh\\b|\\bextra\\s+high\\b)",
+      "model": "gemini-4-hydrogen-xhigh"
+    },
+    {
+      "regex": "\\bhydrogen\\b.*\\bhigh\\b",
+      "model": "gemini-4-hydrogen-high"
+    },
+    {
+      "regex": "\\bhydrogen\\b.*\\bmedium\\b",
+      "model": "gemini-4-hydrogen-medium"
+    },
+    {
+      "regex": "\\bhydrogen\\b.*\\blow\\b",
+      "model": "gemini-4-hydrogen-low"
+    },
+    {
+      "regex": "\\bclaude\\s+opus\\s+5[.\\-]5\\b.*\\bhigh\\b",
+      "model": "claude-opus-5-5-high"
+    },
+    {
+      "regex": "\\bclaude\\s+opus\\s+5[.\\-]5\\b.*\\bmedium\\b",
+      "model": "claude-opus-5-5-medium"
+    },
+    {
+      "regex": "\\bclaude\\s+opus\\s+5[.\\-]5\\b.*\\blow\\b",
+      "model": "claude-opus-5-5-low"
+    },
+    {
+      "regex": "\\bclaude\\s+sonnet\\s+5[.\\-]5\\b.*\\bhigh\\b",
+      "model": "claude-sonnet-5-5-high"
+    },
+    {
+      "regex": "\\bclaude\\s+sonnet\\s+5[.\\-]5\\b.*\\bmedium\\b",
+      "model": "claude-sonnet-5-5-medium"
+    },
+    {
+      "regex": "\\bclaude\\s+sonnet\\s+5[.\\-]5\\b.*\\blow\\b",
+      "model": "claude-sonnet-5-5-low"
+    }
+  ]
+}

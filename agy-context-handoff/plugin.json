@@ -1,0 +1,12 @@
+{
+  "name": "agy-context-handoff",
+  "displayName": "AGY Context Handoff (C-Lite)",
+  "description": "轻量双事件上下文预算提醒、事务型免抢鼠键自动换窗与跨代会话日志按需检索插件（C-Lite），与外层 450k 监控共享 SQLite 血缘锁无缝协同（支持自定义大窗口阈值）。",
+  "version": "2.1.0",
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "评估当前会话上下文水位，若已达高水位阶段断点则按六项规范写交接文档并换窗（低于 220k 如确需手动交接请加 --force-manual）",
+    "使用跨代日志检索工具（search_lineage.py）回查历史祖先会话中的关键决策与报错记录",
+    "按全局六项交接规范整理当前进展并归档到规范交接目录"
+  ]
+}
