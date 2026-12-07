@@ -361,11 +361,12 @@ def _is_lock_already_revisited(
     return False
 
 
-def _format_conv_link(title: str, new_cid: str) -> str:
+def _format_conv_link(title: str, new_cid: str, lang: str = "en") -> str:
     safe_title = title.replace("[", "\\[").replace("]", "\\]") if title else new_cid
     if new_cid:
         return f"[{safe_title}](conversation://{new_cid})"
-    return f"**{title or '续篇会话'}**"
+    fallback = "续篇会话" if lang == "zh-CN" else "Continuation Session"
+    return f"**{title or fallback}**"
 
 
 def _handle_post_invocation(
@@ -388,19 +389,29 @@ def _handle_post_invocation(
         _unlink_with_retry(lock_path)
         return {}
 
+    lang = _common.resolve_runtime_lang() if _common is not None else "en"
+    is_zh = lang == "zh-CN"
+
     committed_step = _safe_int(lock_data.get("committed_step_index"), default=-1)
     latest_user_step = _find_latest_user_step(transcript_path)
     if latest_user_step <= committed_step:
         new_cid = str(lock_data.get("new_cid") or "").strip()
-        title = str(lock_data.get("title") or "").strip() or new_cid or "续篇会话"
+        default_title = "续篇会话" if is_zh else "Continuation Session"
+        title = str(lock_data.get("title") or "").strip() or new_cid or default_title
         doc_path = str(lock_data.get("handoff_doc_path") or "").strip()
         orch_note = str(lock_data.get("orchestrator_plan_mode_note") or "").strip()
 
-        link = _format_conv_link(title, new_cid)
-        user_md = f"此会话已自动交接并续建新会话：{link}"
-        if doc_path:
-            user_md += f"（交接文档：`{doc_path}`）"
-        user_md += "。"
+        link = _format_conv_link(title, new_cid, lang=lang)
+        if is_zh:
+            user_md = f"此会话已自动交接并续建新会话：{link}"
+            if doc_path:
+                user_md += f"（交接文档：`{doc_path}`）"
+            user_md += "。"
+        else:
+            user_md = f"This session has been automatically handed off to a new continuation session: {link}"
+            if doc_path:
+                user_md += f" (handoff doc: `{doc_path}`)"
+            user_md += "."
         if orch_note:
             user_md += f"\n\n> {orch_note}"
 
@@ -568,34 +579,60 @@ def _build_blocking_reminder_message(
     l_eff: int,
     active_workers: list[dict[str, Any]],
     in_plan_mode: bool,
+    lang: str = "en",
 ) -> str:
     """Emit ONLY pre-handoff convergence instructions (never contradicts with immediate rollover cmd)."""
     ctx_k = f"{ctx / 1000.0:.1f}k"
     lim_k = f"{l_eff / 1000.0:.0f}k"
-    lines: list[str] = [
-        f"[上下文预算提醒 · T{tier} 前置收敛] 当前上下文约 {ctx_k} / {lim_k} tokens（精确值 {ctx}）。"
-    ]
+    is_zh = lang == "zh-CN"
 
+    if is_zh:
+        lines: list[str] = [
+            f"[上下文预算提醒 · T{tier} 前置收敛] 当前上下文约 {ctx_k} / {lim_k} tokens（精确值 {ctx}）。"
+        ]
+        if active_workers:
+            worker_desc = ", ".join(
+                f"{w.get('name', 'unknown')}({w.get('phase') or 'ACTIVE'})"
+                for w in active_workers
+            )
+            lines.append(
+                f"【阻塞警示 · 活跃 Swarm 未清理】检测到活跃未 kill 的 Swarm 成员：{worker_desc}。"
+                "严禁现在换窗（换窗器会直接拒绝）。请先收束当前波次、验收并合入各 Worker 改动，"
+                "逐一执行 swarm kill 结束全部 Worker；全部清理完成后，下一轮将自动给出正式换窗命令。"
+            )
+        if in_plan_mode:
+            lines.append(
+                "【状态警示 · Orchestrator 只读规划轮 (in_plan_mode)】当前处于只读规划轮，"
+                "请勿新开冗长计划。请先完成最小收敛并调用 exit_plan_mode 进入执行轮"
+                "（规划轮调用换窗器会被拒绝）；进入执行轮后将自动给出正式换窗命令。"
+            )
+        lines.append(
+            "注意：这是自治运行决策，严禁调用 ask_question 向用户询问是否换窗，也严禁直接结轮停工；请直接推进上述前置收敛。"
+        )
+        return "\n".join(lines)
+
+    lines = [
+        f"[Context Budget Notice · T{tier} Pre-Handoff Convergence] Current context is ~{ctx_k} / {lim_k} tokens (exact: {ctx})."
+    ]
     if active_workers:
         worker_desc = ", ".join(
             f"{w.get('name', 'unknown')}({w.get('phase') or 'ACTIVE'})"
             for w in active_workers
         )
         lines.append(
-            f"【阻塞警示 · 活跃 Swarm 未清理】检测到活跃未 kill 的 Swarm 成员：{worker_desc}。"
-            "严禁现在换窗（换窗器会直接拒绝）。请先收束当前波次、验收并合入各 Worker 改动，"
-            "逐一执行 swarm kill 结束全部 Worker；全部清理完成后，下一轮将自动给出正式换窗命令。"
+            f"[Blocking Alert · Active Swarm Workers] Active un-killed Swarm workers detected: {worker_desc}. "
+            "Do NOT roll over yet (the rollover CLI will reject it). Wrap up the current wave, verify and integrate worker changes, "
+            "and run `swarm` `kill` on every worker; once all workers are terminated, the formal rollover command will be provided on the next turn."
         )
-
     if in_plan_mode:
         lines.append(
-            "【状态警示 · Orchestrator 只读规划轮 (in_plan_mode)】当前处于只读规划轮，"
-            "请勿新开冗长计划。请先完成最小收敛并调用 exit_plan_mode 进入执行轮"
-            "（规划轮调用换窗器会被拒绝）；进入执行轮后将自动给出正式换窗命令。"
+            "[State Alert · Orchestrator Read-Only Plan Turn (in_plan_mode)] Currently in a read-only planning turn. "
+            "Do not start a long new plan; converge minimally and call `exit_plan_mode` to enter the execution turn "
+            "(calling the rollover CLI during plan mode will be rejected). The formal rollover command will be provided once in execution mode."
         )
-
     lines.append(
-        "注意：这是自治运行决策，严禁调用 ask_question 向用户询问是否换窗，也严禁直接结轮停工；请直接推进上述前置收敛。"
+        "Note: This is an autonomous runtime decision. NEVER call `ask_question` to ask whether to hand off, "
+        "and NEVER stop or end the turn prematurely; proceed directly with the convergence steps above."
     )
     return "\n".join(lines)
 
@@ -609,34 +646,65 @@ def _build_formal_reminder_message(
     tier2: int,
     suggested_doc_path: pathlib.Path,
     outer_threshold: int = 450000,
+    lang: str = "en",
 ) -> str:
     """Emit concise, contradiction-free T1/T2 rollover guidance."""
     ctx_k = f"{ctx / 1000.0:.1f}k"
     lim_k = f"{l_eff / 1000.0:.0f}k"
     t1_k = f"{tier1 / 1000.0:.0f}k"
     t2_k = f"{tier2 / 1000.0:.0f}k"
+    outer_k = f"{outer_threshold / 1000.0:.0f}k"
     cmd = f'python -X utf8 "{NEW_CTX_SCRIPT}" --doc "{suggested_doc_path}"'
+    is_zh = lang == "zh-CN"
+
+    if is_zh:
+        if tier == 1:
+            return "\n".join(
+                [
+                    f"[上下文预算提醒 · T1 软建议（阈值 {t1_k}）] 当前上下文约 {ctx_k} / {lim_k} tokens（精确值 {ctx}）。",
+                    "仅在刚完成独立阶段且预计剩余工作量仍大时主动换窗；若约 50k 内可自然收尾请直接做完不换窗。"
+                    "这是自治运行决策，严禁调用 ask_question 向用户询问是否换窗，也严禁因本提示直接结轮停工；"
+                    "内层自发换窗走本地 API，白天与夜间均严禁调用 voice-call.ps1（单用插件且处于夜间静音时请加 --voice-mode silent）。",
+                    f"如需在当前断点换窗：先按全局六项交接规范写入 `{suggested_doc_path}`，再经 run_command 执行：\n`{cmd}`",
+                ]
+            )
+        return "\n".join(
+            [
+                f"[上下文预算提醒 · T2 强收尾（阈值 {t2_k}）] 当前上下文约 {ctx_k} / {lim_k} tokens（精确值 {ctx}）。",
+                f"请仅收尾当前原子步骤（不再新开阶段），取消活跃 schedule 定时任务，按全局六项交接规范写入 `{suggested_doc_path}`，"
+                f"并立即经 run_command 执行：\n`{cmd}`",
+                "这是自治运行决策，严禁调用 ask_question 向用户询问是否换窗，也严禁直接结轮停工；"
+                "内层换窗走本地 API，白天与夜间均严禁调用 voice-call.ps1（单用插件夜间静音请加 --voice-mode silent）；"
+                f"逾期将由外层 {outer_k} 监控接管。",
+            ]
+        )
 
     if tier == 1:
         return "\n".join(
             [
-                f"[上下文预算提醒 · T1 软建议（阈值 {t1_k}）] 当前上下文约 {ctx_k} / {lim_k} tokens（精确值 {ctx}）。",
-                "仅在刚完成独立阶段且预计剩余工作量仍大时主动换窗；若约 50k 内可自然收尾请直接做完不换窗。"
-                "这是自治运行决策，严禁调用 ask_question 向用户询问是否换窗，也严禁因本提示直接结轮停工；"
-                "内层自发换窗走本地 API，白天与夜间均严禁调用 voice-call.ps1（单用插件且处于夜间静音时请加 --voice-mode silent）。",
-                f"如需在当前断点换窗：先按全局六项交接规范写入 `{suggested_doc_path}`，再经 run_command 执行：\n`{cmd}`",
+                f"[Context Budget Notice · T1 Soft Recommendation (threshold {t1_k})] Current context is ~{ctx_k} / {lim_k} tokens (exact: {ctx}).",
+                "Roll over proactively ONLY if you just finished a self-contained phase and substantial work remains; "
+                "if the task can finish naturally within ~50k tokens, complete it directly without rolling over. "
+                "This is an autonomous runtime decision: NEVER call `ask_question` to ask the user whether to roll over, "
+                "and NEVER end your turn early because of this notice. "
+                "Inner rollover uses the local HTTP API—NEVER invoke `voice-call.ps1` in daytime or overnight "
+                "(pass `--voice-mode silent` if running standalone in overnight silent mode).",
+                f"To roll over at this breakpoint: write a complete 6-section handoff document to `{suggested_doc_path}`, "
+                f"then execute via `run_command`:\n`{cmd}`",
             ]
         )
 
-    outer_k = f"{outer_threshold / 1000.0:.0f}k"
     return "\n".join(
         [
-            f"[上下文预算提醒 · T2 强收尾（阈值 {t2_k}）] 当前上下文约 {ctx_k} / {lim_k} tokens（精确值 {ctx}）。",
-            f"请仅收尾当前原子步骤（不再新开阶段），取消活跃 schedule 定时任务，按全局六项交接规范写入 `{suggested_doc_path}`，"
-            f"并立即经 run_command 执行：\n`{cmd}`",
-            "这是自治运行决策，严禁调用 ask_question 向用户询问是否换窗，也严禁直接结轮停工；"
-            "内层换窗走本地 API，白天与夜间均严禁调用 voice-call.ps1（单用插件夜间静音请加 --voice-mode silent）；"
-            f"逾期将由外层 {outer_k} 监控接管。",
+            f"[Context Budget Notice · T2 Mandatory Wrap-Up (threshold {t2_k})] Current context is ~{ctx_k} / {lim_k} tokens (exact: {ctx}).",
+            f"Finish ONLY your current atomic step (do not start a new phase), cancel any active `schedule` timers, "
+            f"write a complete 6-section handoff document to `{suggested_doc_path}`, "
+            f"and immediately execute via `run_command`:\n`{cmd}`",
+            "This is an autonomous runtime decision: NEVER call `ask_question` to ask whether to roll over, "
+            "and NEVER stop prematurely. "
+            "Inner rollover uses the local HTTP API—NEVER invoke `voice-call.ps1` in daytime or overnight "
+            "(pass `--voice-mode silent` for standalone overnight silent mode); "
+            f"overdue sessions will be taken over by the outer {outer_k} monitor.",
         ]
     )
 
@@ -652,6 +720,8 @@ def _handle_pre_invocation(
 
     scratch_dir = artifact_dir / "scratch"
     ctx_state_path = scratch_dir / "ctx_state.json"
+    lang = _common.resolve_runtime_lang() if _common is not None else "en"
+    is_zh = lang == "zh-CN"
 
     # Fast Path 1: committed handoff lock & user revisit routing
     lock_path = scratch_dir / "handed_off.lock"
@@ -663,15 +733,19 @@ def _handle_pre_invocation(
                 _unlink_with_retry(lock_path)
             else:
                 new_cid = str(lock_data.get("new_cid") or "").strip()
-                title = str(lock_data.get("title") or "").strip() or new_cid or "续篇会话"
+                default_title = "续篇会话" if is_zh else "Continuation Session"
+                title = str(lock_data.get("title") or "").strip() or new_cid or default_title
                 doc_path = str(lock_data.get("handoff_doc_path") or "").strip()
                 orch_note = str(lock_data.get("orchestrator_plan_mode_note") or "").strip()
                 committed_step = _safe_int(lock_data.get("committed_step_index"), default=-1)
                 latest_user_step = _find_latest_user_step(transcript_path)
-                link = _format_conv_link(title, new_cid)
+                link = _format_conv_link(title, new_cid, lang=lang)
 
                 if latest_user_step <= committed_step:
-                    user_md = f"此会话已交接至 {link}，后台唤醒已自动拦截。"
+                    if is_zh:
+                        user_md = f"此会话已交接至 {link}，后台唤醒已自动拦截。"
+                    else:
+                        user_md = f"This session was already handed off to {link}; background wakeup automatically intercepted."
                     if orch_note:
                         user_md += f"\n\n> {orch_note}"
                     return {
@@ -702,13 +776,22 @@ def _handle_pre_invocation(
                 )
                 _unlink_with_retry(lock_path)
 
-                doc_note = f"（交接文档：`{doc_path}`）" if doc_path else ""
-                revisit_msg = (
-                    f"[旧代会话回访提醒] 此会话此前已交接至 {link}{doc_note}，"
-                    "检测到用户在旧代会话发起了新消息，已标记为 revisited 并解除交接锁。"
-                    "若用户是纯只读追问或咨询，请直接正常回答，并在回复中顺带一句提示此会话已交接至上述新会话；"
-                    "仅在准备修改工作区文件或继续推进原任务前，先向用户明确确认，避免与续篇并发覆盖。"
-                )
+                if is_zh:
+                    doc_note = f"（交接文档：`{doc_path}`）" if doc_path else ""
+                    revisit_msg = (
+                        f"[旧代会话回访提醒] 此会话此前已交接至 {link}{doc_note}，"
+                        "检测到用户在旧代会话发起了新消息，已标记为 revisited 并解除交接锁。"
+                        "若用户是纯只读追问或咨询，请直接正常回答，并在回复中顺带一句提示此会话已交接至上述新会话；"
+                        "仅在准备修改工作区文件或继续推进原任务前，先向用户明确确认，避免与续篇并发覆盖。"
+                    )
+                else:
+                    doc_note = f" (handoff doc: `{doc_path}`)" if doc_path else ""
+                    revisit_msg = (
+                        f"[Previous-Generation Session Revisit Notice] This session was previously handed off to {link}{doc_note}. "
+                        "A new user message was detected here, so the session has been marked as 'revisited' and unlocked. "
+                        "For read-only questions or consultations, answer normally and briefly mention that active work continues in the session above; "
+                        "explicitly confirm with the user before modifying workspace files or resuming the original task to avoid concurrent overwrites."
+                    )
                 return {
                     "terminationBehavior": "",
                     "injectSteps": [
@@ -865,6 +948,7 @@ def _handle_pre_invocation(
             l_eff=l_eff,
             active_workers=active_workers,
             in_plan_mode=in_plan_mode,
+            lang=lang,
         )
         return {
             "terminationBehavior": "",
@@ -894,6 +978,7 @@ def _handle_pre_invocation(
         tier2=tier2,
         suggested_doc_path=suggested_doc_path,
         outer_threshold=outer_threshold,
+        lang=lang,
     )
     return {
         "terminationBehavior": "",

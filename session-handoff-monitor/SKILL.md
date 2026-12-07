@@ -184,12 +184,12 @@ Process every item in `events`, verify completion criteria, and restart `sentine
 
 - **`ERROR_IDLE` (unrecovered terminal error while `watching`)**:
   - If `is_quota_error` is `true`: apply the hard quota guardrail (do not nudge, never click `Enable Overages`).
-  - Otherwise (including transient 429 `is_rate_limit: true`): send a short resume nudge (`你上一步因 API/网络报错中断，请先核查本地文件或后台任务状态避免重复写入，确认后从断点继续推进当前任务。`), update via `mark --state "<STATE>" <slot> [--reset-nudges] --nudge-step <last_step>`, and restart `sentinel.py`.
+  - Otherwise (including transient 429 `is_rate_limit: true`): send a short resume nudge (`Your previous step was interrupted by an API/network error. Please check local file and background task states first to avoid duplicate writes, then resume from the breakpoint.` — or the Simplified Chinese equivalent when operating in `zh-CN`; both are automatically filtered from structured anchors), update via `mark --state "<STATE>" <slot> [--reset-nudges] --nudge-step <last_step>`, and restart `sentinel.py`.
 
 - **`SELF_THRESHOLD` (monitor's own context `>= self.threshold`, default `450k`)**:
   1. Cancel this monitor's `schedule` cron and ensure no `sentinel.py` task remains running.
   2. Write a complete 6-part handoff document to `<handoffs_dir>/<monitor_root_id>/gen<N>.md` (or `%TEMP%` if unavailable), naming `<STATE_PATH>`, `<LINEAGE_DB>`, this `SKILL.md` path, and every active/paused slot snapshot.
-  3. Create successor `Antigravity 会话监控与管理 (续<N+1>)` via `ConversationService/CreateConversation` in the same `projectId` and current model, instructing it to read this `SKILL.md` and handoff doc and immediately resume monitoring without waiting for confirmation.
+  3. Create successor `Antigravity Session Monitor (Cont. <N+1>)` (or `Antigravity 会话监控与管理 (续<N+1>)` in `zh-CN`) via `ConversationService/CreateConversation` in the same `projectId` and current model, instructing it to read this `SKILL.md` and handoff doc and immediately resume monitoring without waiting for confirmation.
   4. Run `handoff_helper.py self-update --state "<STATE>" --cid <new_cid>` (writes `monitor_role.flag` and updates `lineage.sqlite` as `handoff_monitor`) and switch pins (`pin <new_cid> --pinned true` and `pin <self_cid> --pinned false`), then stop completely.
 
 ---
@@ -220,5 +220,7 @@ Keep per-run monitor state (`monitor-state.json`, `monitor-log.jsonl`, prompt fi
   `python -X utf8 "<SKILL_DIR>\scripts\handoff_helper.py" extract <cid> --state "<STATE>"`
 - **Switch daytime / overnight silent mode** (also syncs `lineage.sqlite` `voice_clause`):
   `python -X utf8 "<SKILL_DIR>\scripts\handoff_helper.py" mode --state "<STATE>" daytime|silent`
+- **Switch runtime language (`en` default / `zh-CN` optional)**:
+  Pass `--lang zh-CN` (or `--lang en`) to `handoff_helper.py` subcommands, set `AGY_CTX_LANG=zh-CN`, or set `"lang": "zh-CN"` in `~/.gemini/config/plugin-data/agy-context-handoff/thresholds.json` (precedence: `--lang` > `AGY_CTX_LANG` > `thresholds.json["lang"]` > `"en"`).
 - **Pause / resume all**:
   `python -X utf8 "<SKILL_DIR>\scripts\handoff_helper.py" mark --state "<STATE>" --all --status paused|watching`

@@ -28,6 +28,31 @@ DEFAULT_THRESHOLD = 450000
 DEFAULT_FORCE_INJECT_THRESHOLD = 512000
 DEFAULT_MODEL_FALLBACK = "gemini-4-carbon-high"
 
+DEFAULT_LANG = "en"
+SUPPORTED_LANGS = ("en", "zh-CN")
+
+VOICE_CLAUSE_DAYTIME_EN = "Daytime voice alerts enabled"
+VOICE_CLAUSE_SILENT_EN = "Overnight silent mode, do not invoke voice alerts"
+VOICE_CLAUSE_DAYTIME_ZH = "白天照常语音提醒"
+VOICE_CLAUSE_SILENT_ZH = "夜间全程静音，不调用语音播报"
+
+_VOICE_CLAUSE_ANY_RE = re.compile(
+    r"白天照常语音提醒|夜间全程静音，不调用语音播报|"
+    r"Daytime voice alerts enabled|Overnight silent mode,\s*do not invoke voice alerts",
+    re.IGNORECASE,
+)
+_VOICE_SILENT_HINT_RE = re.compile(
+    r"夜间全程静音(?:，不调用语音播报)?|全程静音[，,、 ]*不调用语音|禁止调用\s*voice-call\.ps1|"
+    r"overnight\s+silent\s+mode(?:,\s*do\s+not\s+invoke\s+voice\s+alerts)?|"
+    r"silent\s+mode[,\s]+do\s+not\s+(?:invoke|call|play)\s+voice",
+    re.IGNORECASE,
+)
+_VOICE_DAYTIME_HINT_RE = re.compile(
+    r"白天照常语音提醒|daytime\s+voice\s+alerts\s+enabled",
+    re.IGNORECASE,
+)
+_CONT_SUFFIX_RE = re.compile(r"\s*\((?:续\s*\d+|Cont\.\s*\d+)\)\s*$", re.IGNORECASE)
+
 HANDOFF_PROMPT_BEGIN = "<!-- HANDOFF_PROMPT_BEGIN -->"
 HANDOFF_PROMPT_END = "<!-- HANDOFF_PROMPT_END -->"
 RUNTIME_ANCHOR_BEGIN = "<!-- RUNTIME_ANCHOR_BEGIN -->"
@@ -168,10 +193,62 @@ _POSIX_MD_RE = re.compile(
     re.IGNORECASE,
 )
 
-# Loose 6-section header patterns
+# Loose 6-section header patterns (supports English & Chinese numbered and semantic headings)
 _CN_NUM_MAP = {"一": 1, "二": 2, "三": 3, "四": 4, "五": 5, "六": 6}
 _SECTION_HEADING_RE = re.compile(
-    r"^\s*(?:#{1,4}\s*|\*\*\s*)?(?:第\s*)?([1-6一二三四五六])[\.\、\)\s：:]+(.*)$"
+    r"^\s*(?:#{1,4}\s*|\*\*\s*)?(?:第\s*|(?:section|part)\s+)?([1-6一二三四五六])(?:\s*[节部分章])?[\.\、\)\-—–\s：:]+(.*)$",
+    re.IGNORECASE,
+)
+_MD_HEADING_ONLY_RE = re.compile(r"^\s*#{1,4}\s+(.+?)\s*#*\s*$")
+_SEMANTIC_SECTION_PATTERNS: tuple[tuple[int, re.Pattern[str]], ...] = (
+    (
+        1,
+        re.compile(
+            r"\b(?:issues?|problems?|challenges?|blockers?|difficult(?:y|ies)|obstacles?|pitfalls?|troubleshoot(?:ing)?)\b|"
+            r"困难|问题|故障|报错|障碍|踩坑",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        2,
+        re.compile(
+            r"\b(?:approaches?|options?|alternatives?|proposals?|trade[-\s]?offs?|rejected|deferred|considered)\b|"
+            r"方案|选项|思路|搁置|取舍",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        3,
+        re.compile(
+            r"\b(?:user\s+requirements?|requirements?|decisions?|preferences?|constraints?|boundar(?:y|ies)|redlines?|guardrails?|agreed|excluded)\b|"
+            r"用户要求|决定|偏好|约束|边界|红线",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        4,
+        re.compile(
+            r"\b(?:current\s+progress|progress|completed|covered|accomplished|implemented)\b|"
+            r"当前进展|进展|已完成|已覆盖|已定",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        5,
+        re.compile(
+            r"\b(?:pending|open\s+(?:items?|questions?|issues?|tasks?)|unresolved|next\s+steps?|commitments?|to[-\s]?do|remaining|upcoming)\b|"
+            r"未决|未解决|已承诺|接下来|待办|后续",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        6,
+        re.compile(
+            r"\b(?:hard[-\s]+to[-\s]+reconstruct|specific\s+details?|exact\s+(?:details?|wording)|details?|references?|paths?|links?|identifiers?|artifacts?|anchors?)\b|"
+            r"难以重建|具体细节|确切措辞|路径|链接",
+            re.IGNORECASE,
+        ),
+    ),
 )
 
 # Structured anchor extraction helpers
@@ -192,20 +269,25 @@ _HANDOFF_LEADING_RE = re.compile(r"^/handoff(?:\s|$)", re.IGNORECASE)
 _CONTROL_SLASH_RE = re.compile(r"^/(?:handoff|compact|clear|new|btw)(?:\s|$)", re.IGNORECASE)
 _MONITOR_NUDGE_MARKERS = (
     "[受用户委托的会话监控通知]",
+    "[Session Monitor Notice]",
+    "[Delegated Session Monitor Notice]",
     "[handoff-req:",
     "你上一步因 API/网络报错中断",
+    "Your previous step was interrupted by an API/network error",
 )
 _CONSTRAINT_KEYWORD_RE = re.compile(
     r"不要|严禁|禁止|只读|必须|保留|不得|切勿|不能|勿|严防|红线|约束|边界|"
-    r"hard\s+boundary|must\s+not|do\s+not|don't|read[-\s]?only|never",
+    r"\b(?:hard\s+boundary|must(?:\s+not)?|mustn't|never|do\s+not|don't|"
+    r"forbid(?:den)?|prohibit(?:ed)?|read[-\s]?only|strictly|preserve|redline|constraint)\b",
     re.IGNORECASE,
 )
 # Action-authorization keywords per GEMINI.md ("用户说'启动'才动手执行") MUST NEVER be filtered
 _AUTH_ACTION_KEYWORD_RE = re.compile(
-    r"启动|批准|同意|动手|实施|改造|授权|approve|approved|launch|execute",
+    r"启动|批准|同意|动手|实施|改造|授权|"
+    r"\b(?:approve|approved|start|launch|execute|authorize|authorized)\b",
     re.IGNORECASE,
 )
-# Pure conversational fillers / confirmations (deliberately excludes 启动/批准/同意/执行/确认)
+# Pure conversational fillers / confirmations (deliberately excludes 启动/批准/同意/执行/确认/start/approve/launch/execute)
 _PURE_ACK_WORDS = frozenset(
     {
         "继续",
@@ -221,16 +303,30 @@ _PURE_ACK_WORDS = frozenset(
         "知道了",
         "ok",
         "okay",
+        "k",
+        "kk",
         "yes",
+        "yep",
+        "yup",
+        "yeah",
+        "sure",
         "y",
         "go",
         "go ahead",
         "proceed",
         "continue",
+        "keep going",
+        "carry on",
         "lgtm",
         "done",
         "thanks",
+        "thank you",
         "thx",
+        "ty",
+        "ack",
+        "got it",
+        "sounds good",
+        "retry",
         "谢谢",
         "嗯",
         "嗯嗯",
@@ -356,6 +452,116 @@ def load_threshold_profile(db_path: pathlib.Path | None = None) -> dict[str, int
 def get_default_outer_thresholds(db_path: pathlib.Path | None = None) -> tuple[int, int]:
     prof = load_threshold_profile(db_path)
     return prof["outer_threshold"], prof["outer_force_inject_threshold"]
+
+
+def normalize_lang(val: str | None) -> str:
+    """Normalize runtime language code to 'zh-CN' or 'en' (default)."""
+    if not isinstance(val, str):
+        return DEFAULT_LANG
+    norm = val.strip().lower().replace("_", "-")
+    if norm in {"zh", "zh-cn", "zh-hans", "cn"}:
+        return "zh-CN"
+    return DEFAULT_LANG
+
+
+def resolve_runtime_lang(
+    cli_lang: str | None = None,
+    db_path: pathlib.Path | None = None,
+) -> str:
+    """Resolve runtime prompt/output language.
+
+    Priority: explicit cli_lang > AGY_CTX_LANG env var > thresholds.json["lang"] > built-in "en".
+    """
+    if cli_lang is not None and str(cli_lang).strip():
+        return normalize_lang(str(cli_lang))
+
+    env_lang = os.environ.get("AGY_CTX_LANG", "").strip()
+    if env_lang:
+        return normalize_lang(env_lang)
+
+    cfg_path = _resolve_thresholds_file(db_path)
+    try:
+        if cfg_path.is_file():
+            raw = json.loads(cfg_path.read_text(encoding="utf-8", errors="replace").lstrip("\ufeff"))
+            if isinstance(raw, dict):
+                raw_lang = raw.get("lang")
+                if isinstance(raw_lang, str) and raw_lang.strip():
+                    return normalize_lang(raw_lang)
+    except Exception:
+        pass
+
+    return DEFAULT_LANG
+
+
+def get_voice_clause(silent_mode: bool, lang: str = DEFAULT_LANG) -> str:
+    """Return canonical daytime or silent voice clause in the target language."""
+    if normalize_lang(lang) == "zh-CN":
+        return VOICE_CLAUSE_SILENT_ZH if silent_mode else VOICE_CLAUSE_DAYTIME_ZH
+    return VOICE_CLAUSE_SILENT_EN if silent_mode else VOICE_CLAUSE_DAYTIME_EN
+
+
+def classify_voice_clause_mode(text: str | None) -> str | None:
+    """Detect whether text declares 'silent' or 'daytime' voice policy (English or Chinese)."""
+    if not text:
+        return None
+    s = str(text)
+    last_silent = -1
+    for m in _VOICE_SILENT_HINT_RE.finditer(s):
+        last_silent = m.start()
+    last_daytime = -1
+    for m in _VOICE_DAYTIME_HINT_RE.finditer(s):
+        last_daytime = m.start()
+    if last_silent < 0 and last_daytime < 0:
+        return None
+    if last_silent >= 0 and last_daytime < 0:
+        return "silent"
+    if last_daytime >= 0 and last_silent < 0:
+        return "daytime"
+    return "silent" if last_silent >= last_daytime else "daytime"
+
+
+def normalize_voice_clause_for_lang(
+    clause_or_text: str | None,
+    lang: str = DEFAULT_LANG,
+) -> str | None:
+    """Normalize a known English/Chinese voice clause into target language; preserve custom strings."""
+    if not clause_or_text or not str(clause_or_text).strip():
+        return None
+    mode = classify_voice_clause_mode(clause_or_text)
+    if mode is not None:
+        return get_voice_clause(mode == "silent", lang)
+    return str(clause_or_text).strip()
+
+
+def reconcile_voice_clause(text: str, voice_clause: str) -> str:
+    """Replace any stale English/Chinese daytime or silent voice clause with the authoritative clause."""
+    if not text:
+        return text
+    return _VOICE_CLAUSE_ANY_RE.sub(voice_clause, text)
+
+
+def strip_continuation_suffix(raw_title: str) -> str:
+    """Strip trailing '(续N)' or '(Cont. N)' continuation suffixes (including stacked mixed suffixes)."""
+    s = (raw_title or "").strip()
+    while True:
+        nxt = _CONT_SUFFIX_RE.sub("", s).strip()
+        if nxt == s:
+            break
+        s = nxt
+    return s
+
+
+def format_continuation_title(
+    raw_base_title: str,
+    next_gen: int,
+    lang: str = DEFAULT_LANG,
+    fallback: str = "",
+) -> str:
+    """Format continuation title with language-appropriate suffix: '(Cont. N)' or '(续N)'."""
+    base = strip_continuation_suffix(raw_base_title) or fallback
+    if normalize_lang(lang) == "zh-CN":
+        return f"{base} (续{next_gen})"
+    return f"{base} (Cont. {next_gen})"
 
 
 def now_iso() -> str:
@@ -987,14 +1193,23 @@ def validate_handoff_doc(
         if in_code_fence:
             continue
         m = _SECTION_HEADING_RE.match(line)
-        if not m:
+        if m:
+            token = m.group(1)
+            sec_num = _CN_NUM_MAP.get(token) if token in _CN_NUM_MAP else int(token)
+            leading_spaces = len(line) - len(line.lstrip(" "))
+            is_md_heading = stripped.startswith(("#", "**"))
+            if is_md_heading or leading_spaces <= 2:
+                section_starts.append((idx, sec_num, m.group(2).strip()))
             continue
-        token = m.group(1)
-        sec_num = _CN_NUM_MAP.get(token) if token in _CN_NUM_MAP else int(token)
-        leading_spaces = len(line) - len(line.lstrip(" "))
-        is_md_heading = stripped.startswith(("#", "**"))
-        if is_md_heading or leading_spaces <= 2:
-            section_starts.append((idx, sec_num, m.group(2).strip()))
+
+        # Bilingual semantic Markdown heading fallback (unnumbered ## Headings)
+        m_hdr = _MD_HEADING_ONLY_RE.match(line)
+        if m_hdr:
+            heading_text = m_hdr.group(1).strip()
+            for sec_num, sem_re in _SEMANTIC_SECTION_PATTERNS:
+                if sem_re.search(heading_text):
+                    section_starts.append((idx, sec_num, ""))
+                    break
 
     found_set: set[int] = set()
     for pos, (line_idx, sec_num, inline_tail) in enumerate(section_starts):
@@ -1435,7 +1650,12 @@ def _is_handoff_trigger_entry(
     c = str(obj.get("content") or "")
     if expected_handoff_marker:
         return expected_handoff_marker in c
-    if "[受用户委托的会话监控通知]" in c or "[handoff-req:" in c:
+    if (
+        "[受用户委托的会话监控通知]" in c
+        or "[Session Monitor Notice]" in c
+        or "[Delegated Session Monitor Notice]" in c
+        or "[handoff-req:" in c
+    ):
         return True
     body = _strip_user_request_wrapper(c)
     return bool(_HANDOFF_LEADING_RE.match(body))
@@ -1887,7 +2107,8 @@ def read_transcript_tail(cid: str, brain_root: pathlib.Path, n: int = 5) -> dict
 
 
 def _is_pure_ack_noise(cleaned: str) -> bool:
-    if len(cleaned) > 15:
+    max_len = 32 if cleaned.isascii() else 15
+    if len(cleaned) > max_len:
         return False
     if _CONSTRAINT_KEYWORD_RE.search(cleaned) or _AUTH_ACTION_KEYWORD_RE.search(cleaned):
         return False
@@ -1897,8 +2118,20 @@ def _is_pure_ack_noise(cleaned: str) -> bool:
     if stripped in _PURE_ACK_WORDS:
         return True
 
-    # Handle compound short ack phrases such as "好，继续", "好的继续吧", "ok 继续", "嗯可以"
-    parts = [p for p in re.split(r"[\s。！？.!?,，、~～:：;；]+", stripped) if p]
+    # Handle compound short ack phrases such as "好，继续", "好的继续吧", "ok 继续", "thanks, go ahead"
+    # Match multi-word ack phrases first before splitting individual words
+    remaining = re.sub(r"[。！？.!?,，、~～:：;；]+", " ", stripped)
+    remaining = re.sub(r"\s+", " ", remaining).strip()
+    if remaining in _PURE_ACK_WORDS:
+        return True
+    for phrase in _PURE_ACK_TOKENS_DESC:
+        if " " in phrase and phrase in remaining:
+            remaining = re.sub(r"(?<!\w)" + re.escape(phrase) + r"(?!\w)", " ", remaining)
+            remaining = re.sub(r"\s+", " ", remaining).strip()
+    if not remaining:
+        return True
+
+    parts = [p for p in remaining.split() if p]
     if parts and all(p in _PURE_ACK_WORDS for p in parts):
         return True
 
@@ -1930,6 +2163,7 @@ def _cap_anchor_text(
     overflow_dir: pathlib.Path | None,
     *,
     file_prefix: str = "",
+    lang: str = DEFAULT_LANG,
 ) -> tuple[str, str | None]:
     if len(text) <= cap:
         return text, None
@@ -1947,10 +2181,19 @@ def _cap_anchor_text(
         atomic_write_text(fpath, text)
         overflow_path = str(fpath)
 
+    is_zh = normalize_lang(lang) == "zh-CN"
     if overflow_path:
-        suffix = f"\n...[已截断，原文共 {len(text)} 字，完整内容已转存: {overflow_path}]"
+        suffix = (
+            f"\n...[已截断，原文共 {len(text)} 字，完整内容已转存: {overflow_path}]"
+            if is_zh
+            else f"\n...[truncated from {len(text)} chars; full text saved to: {overflow_path}]"
+        )
     else:
-        suffix = f"\n...[已截断，原文共 {len(text)} 字]"
+        suffix = (
+            f"\n...[已截断，原文共 {len(text)} 字]"
+            if is_zh
+            else f"\n...[truncated from {len(text)} chars]"
+        )
 
     if cap <= len(suffix):
         return suffix[:cap], overflow_path
@@ -1968,12 +2211,15 @@ def extract_structured_anchors(
     overflow_dir: pathlib.Path | None = None,
     cid: str | None = None,
     cid_prefix: str | None = None,
+    lang: str | None = None,
 ) -> dict[str, Any]:
     """Extract Gen-0 root anchor + recent substantive user directives (strictly <= total_cap).
 
-    Preserves GEMINI.md action-authorization turns (e.g. '启动', '批准') while filtering monitor
-    nudge templates, /handoff / control slash commands, and pure conversational acks.
+    Preserves GEMINI.md action-authorization turns (e.g. '启动', '批准', 'start', 'approve') while
+    filtering monitor nudge templates, /handoff / control slash commands, and pure conversational acks.
     """
+    eff_lang = normalize_lang(lang) if lang is not None else resolve_runtime_lang()
+    is_zh = eff_lang == "zh-CN"
     raw_prefix = (cid_prefix or (cid[:8] if cid else "") or "").strip().rstrip("_")
     safe_prefix = re.sub(r"[^A-Za-z0-9_-]", "_", raw_prefix) if raw_prefix else ""
 
@@ -2071,6 +2317,7 @@ def extract_structured_anchors(
             per_item_cap,
             overflow_dir,
             file_prefix=safe_prefix,
+            lang=eff_lang,
         )
         if ov:
             overflow_files.append(ov)
@@ -2083,6 +2330,7 @@ def extract_structured_anchors(
             per_item_cap,
             overflow_dir,
             file_prefix=safe_prefix,
+            lang=eff_lang,
         )
         if ov:
             overflow_files.append(ov)
@@ -2099,10 +2347,18 @@ def extract_structured_anchors(
             return ""
         parts = [RUNTIME_ANCHOR_BEGIN]
         if r_text:
-            parts.append("### Gen-0 原始目标与硬约束（根锚点）")
+            parts.append(
+                "### Gen-0 原始目标与硬约束（根锚点）"
+                if is_zh
+                else "### Gen-0 Root Anchor (Non-Negotiable Constraints)"
+            )
             parts.append(r_text)
         if rec_items:
-            parts.append("### 本代近期实质用户指令")
+            parts.append(
+                "### 本代近期实质用户指令"
+                if is_zh
+                else "### Recent Substantive Directives"
+            )
             for item in rec_items:
                 parts.append(f"- [step {item['step_index']}] {item['text']}")
         parts.append(RUNTIME_ANCHOR_END)
@@ -2123,7 +2379,11 @@ def extract_structured_anchors(
             cut = min(reducible, excess + 24)
             new_limit = max(min_keep, len(cur_txt) - cut)
             if item["overflow_file"]:
-                note = f"...[转存: {item['overflow_file']}]"
+                note = (
+                    f"...[转存: {item['overflow_file']}]"
+                    if is_zh
+                    else f"...[saved: {item['overflow_file']}]"
+                )
                 head_len = max(0, new_limit - len(note))
                 item["text"] = cur_txt[:head_len].rstrip() + note
             else:

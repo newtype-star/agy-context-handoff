@@ -1,77 +1,79 @@
 # AGY Context Handoff (C-Lite)
 
-`agy-context-handoff` 是面向 Antigravity 的轻量级上下文预算感知与事务型换窗插件（C-Lite 内层），与外层 450k 监控（`session-handoff-monitor`）通过同一份 SQLite 血缘库与 3 阶段 CAS 租约锁无缝协同。
+**English** | [简体中文](./README.zh-CN.md)
 
-## 核心能力与设计原则
+`agy-context-handoff` is a lightweight context-budget awareness and transactional session-rollover plugin (C-Lite inner layer) for **Google Antigravity**. It coordinates seamlessly with the outer 450k monitor (`session-handoff-monitor`) via a shared SQLite lineage ledger and 3-phase CAS lease lock.
 
-- **双事件 fail-open Hook（仅 `PreInvocation` + `PostInvocation`）**：
-  - 绝不注册 `PreToolUse`（规避 Phase 0 验证 1 证实的 `{}` fail-closed 误拦截风险）与 `SessionStart`；
-  - 顶层严格 fail-open：任何异常、畸形输入或文件锁冲突均静默输出 `{}`、零 stderr、退出码 `0`；
-  - 对监控会话（`monitor_role.flag`）、Swarm Worker / `invoke_subagent` 子会话以及小于 `200 KB` 的轻量会话不注入任何内容、不扫大文件，尽早短路退出。
-- **离散有界预算提醒（默认 512k 窗口：350k T1 / 420k T2；支持通过 `thresholds.json` 自定义大窗口）**：
-  - 正常状态下每代至多提醒两次（T1 软建议、T2 强收尾），避免每轮注入破坏前缀缓存；
-  - 将活跃 Swarm 与 Orchestrator 只读规划轮（`in_plan_mode`）阻塞警示与正式换窗命令严格分离：阻塞期间仅输出前置收敛指令，不附加矛盾的立即换窗命令；待 Swarm 全部 `kill` 或 `exit_plan_mode` 完成后，下一轮自动补发一次正式换窗命令；
-  - 明确要求自治执行（严禁调用 `ask_question` 询问是否换窗或提前结轮停工），且内层本地 API 换窗白天/夜间均严禁调用 `voice-call.ps1`。
-- **事务型免抢鼠键换窗 + 跨代原始日志检索**：
-  - 由 Agent 在语义断点通过 `run_command` 调用 `scripts/agy_new_context.py` 完成交接文档校验（仍以完整六项交接规范为标准，命中 `>= 4/6` 节放行并在返回 JSON `warnings` 中提示缺失章节，`< 4` 节拒绝）、规范归档、统一 YAML 元数据（`handoff_schema: "2.1"`）与祖先链注入、3 阶段 CAS 锁、`CreateConversation` 续建、置顶轮换与 `handed_off.lock` 提交；
-  - 换窗提交后由 `PostInvocation` 立即 `terminate` 旧会话循环，同时通过 `metadata.user_markdown` 渲染可点击的新会话跳转卡片 `[<title>](conversation://<new_cid>)`（Orchestrator 续建时一并展示非 Plan mode 提示，绝不使用 `errorMessage`）；
-  - 若旧会话再遇后台/定时唤醒，`PreInvocation` 自动静默拦截并展示跳转卡片；若用户手动回到旧会话发新消息，自动标记 DB 为 `revisited`、解锁放行，允许纯只读追问直接回答，仅在准备修改工作区文件前向用户确认；已回访（`revisited`）旧代默认禁止再次内层换窗以防并发分叉，仅在显式传入 `--allow-branch` 时才允许新开分支；
-  - 续篇可通过 `scripts/search_lineage.py` 直接检索祖先 `transcript_full.jsonl` 并按步号精确回读（天然支持 `<3` 字中文与正则，计入 `tool_calls` 字符预算，绝不依赖损坏的 `chunks/`）。
+## Core Capabilities & Design Principles
 
-## 插件目录拓扑
+- **2-Event Fail-Open Hook (`PreInvocation` + `PostInvocation` Only)**:
+  - Never registers `PreToolUse` (avoiding the `{}` fail-closed denial behavior proved in Phase 0 Verification 1) or `SessionStart`;
+  - Strictly fail-open at the top level: any exception, malformed stdin, or lock contention silently emits `{}`, zero stderr, and exit code `0`;
+  - Short-circuits monitor sessions (`monitor_role.flag`), Swarm workers / `invoke_subagent` child sessions (`rootConversationId != conversationId`), and small transcripts `< 200 KB` with zero injection.
+- **Bounded Discrete Budget Notices (Default 512k Window: 350k T1 / 420k T2; Customizable via `thresholds.json`)**:
+  - Injects at most twice per generation (T1 soft recommendation, T2 mandatory wrap-up) to preserve prompt cache;
+  - Strictly separates active Swarm and Orchestrator read-only Plan-turn (`in_plan_mode`) convergence alerts from formal rollover commands: while blocked, only convergence instructions are injected; once workers are killed or `exit_plan_mode` completes, the formal rollover command fires on the next turn;
+  - Enforces autonomous execution (never calls `ask_question` to ask whether to roll over, never ends the turn early), and strictly forbids invoking `voice-call.ps1` for local-API inner rollovers in both daytime and overnight modes.
+- **Zero-Focus-Steal Transactional Rollover & Cross-Generation Transcript Search**:
+  - At semantic breakpoints, the agent runs `scripts/agy_new_context.py` via `run_command` to validate the 6-section handoff doc (accepts both English and Chinese section headings; passes at `>= 4/6` with missing-section `warnings`, rejects `< 4/6`), archive to the canonical path, inject unified YAML metadata (`handoff_schema: "2.1"`) and ancestors, acquire the 3-phase CAS lock, call `CreateConversation`, swap pins, and write `handed_off.lock`;
+  - On commit, `PostInvocation` immediately `terminate`s the old loop and renders a clickable jump card `[<title>](conversation://<new_cid>)` via `metadata.user_markdown` (plus an Orchestrator non-Plan-mode note when applicable; never uses `errorMessage`);
+  - Future background/timer wakeups on handed-off sessions are silently intercepted by `PreInvocation`; explicit human revisits automatically mark the lock `revisited`, delete the disk lock, permit read-only Q&A, and require `--allow-branch` before spawning a forked continuation;
+  - Continuation sessions can search ancestor `transcript_full.jsonl` files and read exact step ranges via `scripts/search_lineage.py` (supports regex, short CJK queries, and `tool_calls` character budgets without touching non-line-aligned `chunks/`).
+
+## Plugin Directory Layout
 
 ```text
 agy-context-handoff/
-├── plugin.json                        # 插件清单（仅含官方合法顶层字段）
-├── hooks.json                         # 双事件 Hook 配置（PreInvocation / PostInvocation）
-├── README.md                          # 本文档（用户说明，不会被 Agent 自动加载）
+├── plugin.json                        # Official whitelist plugin manifest
+├── hooks.json                         # 2-event hook config (PreInvocation / PostInvocation)
+├── README.md                          # English documentation (default; not auto-loaded by agents)
+├── README.zh-CN.md                    # Simplified Chinese documentation
 ├── assets/
-│   └── logo.svg                       # 128x128 透明边距高对比度图标
+│   └── logo.svg                       # 128x128 high-contrast icon
 ├── config/
-│   └── models.json                    # UI 显示名 <-> API 模型 ID 双向映射表（与外层监控共享）
+│   └── models.json                    # UI label <-> API model ID catalog (shared with outer skill)
 ├── hooks/
-│   └── hook_entry.py                  # fail-open 双事件 Hook 入口
+│   └── hook_entry.py                  # Fail-open 2-event hook entry
 ├── scripts/
-│   ├── _common.py                     # 共享核心工具、模型推断、锚点提取与 Swarm 检查
-│   ├── lineage_db.py                  # SQLite WAL 血缘库与 3 阶段 CAS 租约锁
-│   ├── agy_new_context.py             # 事务型内层换窗 CLI
-│   └── search_lineage.py              # 跨代原始日志搜索与按步回读 CLI
+│   ├── _common.py                     # Shared core utilities, i18n, model inference & Swarm guard
+│   ├── lineage_db.py                  # SQLite WAL lineage ledger & 3-phase CAS lease lock
+│   ├── agy_new_context.py             # Transactional inner rollover CLI
+│   └── search_lineage.py              # Cross-generation transcript search & step-range reader CLI
 └── skills/
     └── context-handoff/
-        └── SKILL.md                   # 按需加载的内层交接与跨代检索指南
+        └── SKILL.md                   # On-demand inner rollover & lineage search skill
 ```
 
-## 安装位置与启用
+## Installation & Activation
 
-将整个 `agy-context-handoff/` 目录复制到 Antigravity 全局插件目录（**复制前请排除各目录下的 `__pycache__/*.pyc` 缓存文件**）：
+Copy the entire `agy-context-handoff/` directory to Antigravity's global plugins directory (**exclude any `__pycache__/*.pyc` files**):
 
-- **通用路径**：`~/.gemini/config/plugins/agy-context-handoff/`
-- **Windows 示例**：`C:\Users\<用户名>\.gemini\config\plugins\agy-context-handoff\`
+- **Generic path**: `~/.gemini/config/plugins/agy-context-handoff/`
+- **Windows example**: `C:\Users\<username>\.gemini\config\plugins\agy-context-handoff\`
 
-安装后 Antigravity 会自动发现该插件，技能与双事件 Hook 无需重启即可在下一轮对话中生效。
+Antigravity discovers the plugin automatically without restarting.
 
-## 一键开关与无损回退
+## One-Click Toggle & Lossless Rollback
 
-- **启用 / 禁用 / 卸载**：在 Antigravity 对话或 Customizations 页面点击 **[agy-context-handoff](customization://agy-context-handoff)** 即可一键实时切换（热生效，无需重启）。
-- **配置安全提示**：切勿手动编辑 `~/.gemini/config/config.json`，以免跳过热加载或覆盖并发写入的权限配置。
-- **无损回退**：禁用或移除本插件后，外层 450k 监控（`session-handoff-monitor`）仍可完全独立运行；已归档的交接文档与 `lineage.sqlite` 血缘记录保留完好，不会影响任何既有会话。
+- **Enable / Disable / Uninstall**: Open **[agy-context-handoff](customization://agy-context-handoff)** in Antigravity chat or the Customizations panel to toggle live without restarting.
+- **Configuration Safety**: Never edit `~/.gemini/config/config.json` manually.
+- **Lossless Rollback**: Disabling or removing this plugin leaves the outer `session-handoff-monitor`, archived handoff docs, and `lineage.sqlite` intact.
 
-## 安装前须知与已知局限
+## Before You Install & Known Limitations
 
-在决定安装到全局插件目录前，请知晓以下 5 项真实运行特征与维护边界：
+1. **Windows Synchronous Hook Cold Start**: `hooks.json` runs `cmd /c python -X utf8 hooks/hook_entry.py` synchronously on Windows. Even on exempted or `< 200 KB` sessions, `PreInvocation` + `PostInvocation` spawn two Python processes per turn (~160–300 ms combined).
+2. **Global Scope (No Per-Workspace Opt-Out Yet)**: Once installed in `~/.gemini/config/plugins/`, the plugin applies globally to all top-level conversations. Runtime language defaults to English (`"en"`) and can be switched to Simplified Chinese (`"zh-CN"`) via `thresholds.json` or `AGY_CTX_LANG`. Toggle globally via `[agy-context-handoff](customization://agy-context-handoff)`.
+3. **Model Compliance Observation**: Base Gemini / Claude / Orchestrator models are not specifically post-trained on this handoff protocol; observe breakpoint judgment on real 350k+ sessions during initial rollout.
+4. **Plaintext Gen-0 Anchor Storage**: Even when used standalone without the outer monitor, inner rollover persists the session chain's Gen-0 initial prompt (`root_anchor_text`), project ID, and handoff path in `~/.gemini/config/plugin-data/agy-context-handoff/lineage.sqlite`.
+5. **Shared Core Multi-Copy Sync**: `config/models.json`, `scripts/_common.py`, and `scripts/lineage_db.py` are mirrored in `session-handoff-monitor/`. Always synchronize both copies and verify identical SHA-256 hashes after any change.
 
-1. **Windows 同步 Hook 冷启动开销**：`hooks.json` 在 Windows 下通过 `cmd /c python -X utf8 hooks/hook_entry.py` 同步执行。即便命中子代理豁免或 `<200 KB` 体积短路，每轮模型调用仍会冷启动 `PreInvocation` + `PostInvocation` 两次 Python 进程（单次约 `100–250 ms`，每轮合计约 `160–300 ms`），并非 0 ms 无耗时。
-2. **全局生效、暂无单项目开关**：安装到 `~/.gemini/config/plugins/` 后，对本机全部工作区的所有顶层会话全局生效（包括未登记外层监控的临时重度会话和纯英文代码库会话；达到 T1/T2 默认 `350k/420k` 时均注入中文提醒）。目前仅支持通过 `[agy-context-handoff](customization://agy-context-handoff)` 全局启停，暂无工作区级 opt-out 文件。
-3. **未专项训练模型的遵从度需实测观察**：当前 Gemini / Claude / Orchestrator 模型均未针对本交接协议做专项后训练，上线初期建议在真实 350k+ 长会话中观察其断点判断与格式稳定性。
-4. **配置目录明文持久化 Gen-0 根锚点**：即使单用插件不启动外层监控，执行内层换窗也会在 `~/.gemini/config/plugin-data/agy-context-handoff/lineage.sqlite` 中明文落盘该会话链的 Gen-0 原始请求文本（`root_anchor_text`）、项目 ID 与交接路径。
-5. **共享核心多副本防漂移**：`config/models.json`、`scripts/_common.py` 与 `scripts/lineage_db.py` 同时存在于本插件与外层 `session-handoff-monitor` 技能目录中。日后修改任意共享文件时，务必同步更新两端并校验 SHA-256 字节一致，避免锁契约或模型表漂移。
+## Threshold & Language Configuration (`thresholds.json` & Env Overrides)
 
-## 阈值配置（`thresholds.json` 与环境变量覆盖项）
-
-开箱默认面向标准 **512k 上下文窗口**（内层 `350k / 420k`，外层 `450k / 512k`）。如果你的 Antigravity 拥有更大窗口（例如关闭了原生自动压缩且窗口为 `786k`），无需修改插件源码，直接在 `~/.gemini/config/plugin-data/agy-context-handoff/thresholds.json` 写入 JSON 即可同时对内层 Hook 与外层哨兵生效（优先级：`AGY_CTX_*` 环境变量 > `thresholds.json` > 内置 512k 默认值）：
+Out of the box, the plugin defaults to **English (`"en"`)** and a standard **512k context window** (`350k / 420k` inner, `450k / 512k` outer). To customize language or large-window thresholds (for example, `786k` with native auto-compaction disabled) **without modifying plugin source**, write `~/.gemini/config/plugin-data/agy-context-handoff/thresholds.json`:
 
 ```json
 {
+  "lang": "zh-CN",
   "effective_limit": 786000,
   "tier1": 450000,
   "tier2": 512000,
@@ -82,32 +84,33 @@ agy-context-handoff/
 }
 ```
 
-全部环境变量覆盖项（缺省使用 `thresholds.json` 或 512k 默认值）：
+Precedence: CLI flags (`--lang`) > `AGY_CTX_*` env vars > `thresholds.json` > built-in defaults (`"en"` / 512k).
 
-| 环境变量 | 默认值 | 说明 |
+| Environment Variable | Default | Description |
 | :--- | :--- | :--- |
-| `AGY_CTX_EFFECTIVE_LIMIT` | `512000` | 有效上下文上限（tokens）；当小于基准上限时，T1/T2 自动按 `0.68` / `0.82` 比例向下缩放 |
-| `AGY_CTX_TIER1` | `350000` | T1 软建议阈值（tokens） |
-| `AGY_CTX_TIER2` | `420000` | T2 强收尾阈值（tokens） |
-| `AGY_CTX_OUTER_THRESHOLD` | `450000` | 外层哨兵兜底阈值（tokens） |
-| `AGY_CTX_OUTER_FORCE_THRESHOLD` | `512000` | 外层哨兵硬强注阈值（tokens） |
-| `AGY_CTX_MIN_BYTES` | `200000` | `PreInvocation` 对 `transcript.jsonl` 的体积短路下限（字节） |
-| `AGY_CTX_MIN_FLOOR` | `220000` | `agy_new_context.py` 主动换窗最小水位下限（保护前缀缓存；可用 `--force-manual` 跳过） |
-| `AGY_CTX_VOICE_MODE` | *(空)* | 可选 `daytime` / `silent`；显式覆盖单用插件时的续篇语音条款 |
-| `ANTIGRAVITY_THRESHOLDS_FILE` | `~/.gemini/config/plugin-data/agy-context-handoff/thresholds.json` | 可选自定义阈值配置文件路径（默认位于 `ANTIGRAVITY_LINEAGE_DB` 同目录） |
-| `ANTIGRAVITY_LINEAGE_DB` | `~/.gemini/config/plugin-data/agy-context-handoff/lineage.sqlite` | 共享血缘与 CAS 锁 SQLite 路径（故意忽略 `PLUGIN_DATA`，确保与外层监控共用单库） |
-| `ANTIGRAVITY_HANDOFFS_DIR` | `~/.gemini/antigravity/handoffs` | 规范交接文档归档根目录（`<root_lineage_id>/gen<N>.md`） |
-| `ANTIGRAVITY_BRAIN_ROOT` | `~/.gemini/antigravity/brain` | Antigravity 会话日志与 `scratch/` 根目录 |
+| `AGY_CTX_LANG` | `en` | Runtime language (`en` or `zh-CN`; aliases `zh`, `zh-cn`, `zh_cn`, `zh-hans`, `cn` normalize to `zh-CN`) |
+| `AGY_CTX_EFFECTIVE_LIMIT` | `512000` | Effective context window (tokens); when lower than baseline, T1/T2 auto-scale via `0.68` / `0.82` |
+| `AGY_CTX_TIER1` | `350000` | T1 soft recommendation threshold (tokens) |
+| `AGY_CTX_TIER2` | `420000` | T2 mandatory wrap-up threshold (tokens) |
+| `AGY_CTX_OUTER_THRESHOLD` | `450000` | Outer sentinel fallback trigger threshold (tokens) |
+| `AGY_CTX_OUTER_FORCE_THRESHOLD` | `512000` | Outer sentinel hard force-inject threshold (tokens) |
+| `AGY_CTX_MIN_BYTES` | `200000` | `PreInvocation` transcript size short-circuit floor (bytes) |
+| `AGY_CTX_MIN_FLOOR` | `220000` | Minimum token floor for `agy_new_context.py` (bypass with `--force-manual`) |
+| `AGY_CTX_VOICE_MODE` | *(empty)* | Optional `daytime` / `silent` override for standalone continuation voice clause |
+| `ANTIGRAVITY_THRESHOLDS_FILE` | `~/.gemini/config/plugin-data/agy-context-handoff/thresholds.json` | Optional custom config file path (defaults beside `ANTIGRAVITY_LINEAGE_DB`) |
+| `ANTIGRAVITY_LINEAGE_DB` | `~/.gemini/config/plugin-data/agy-context-handoff/lineage.sqlite` | Shared SQLite lineage & CAS lock path (intentionally ignores `PLUGIN_DATA`) |
+| `ANTIGRAVITY_HANDOFFS_DIR` | `~/.gemini/antigravity/handoffs` | Canonical handoff archive root (`<root_lineage_id>/gen<N>.md`) |
+| `ANTIGRAVITY_BRAIN_ROOT` | `~/.gemini/antigravity/brain` | Antigravity transcript and `scratch/` root directory |
 
-## 已知平台边界（Phase 0 实证）
+## Known Platform Boundaries (Phase 0 Empirical Findings)
 
-1. **Hook 环境变量边界**：Hook 子进程不继承 `ANTIGRAVITY_LS_ADDRESS`、`ANTIGRAVITY_CSRF_TOKEN` 与 `ANTIGRAVITY_PROJECT_ID`，因此换窗必须由 Agent 通过 `run_command` 调用 `scripts/agy_new_context.py`。
-2. **Terminal Sandbox 降级**：若运行环境开启了确定性拦截本地回环端口的 Terminal Sandbox（HTTP 403 / `ConnectionRefused` / 缺凭据），`agy_new_context.py` 会记录 `sandbox_blocked=true` 并以 `rc=0` 优雅退回外层兜底监控（默认 450k；严禁申请 `BypassSandbox`）；单次瞬时超时不会永久锁死内层换窗。
-3. **Orchestrator 续建粒度**：通过 `CreateConversation` 续建 Orchestrator 会话可 100% 保留 `gemini-pro-orchestrator*` 模型 ID，但 API 无 `mode` 参数，新建会话默认处于非 Plan 执行态；换窗器会在新会话开场提示与旧会话结束跳转卡片中双端提醒，如需继续使用 UI 的 Plan mode 交互审批流，请在续篇 UI 中手动切换。
+1. **Hook Environment Isolation**: Hook subprocesses do not inherit `ANTIGRAVITY_LS_ADDRESS`, `ANTIGRAVITY_CSRF_TOKEN`, or `ANTIGRAVITY_PROJECT_ID`; therefore rollover must run via the agent invoking `scripts/agy_new_context.py` in `run_command`.
+2. **Terminal Sandbox Fallback**: When Terminal Sandbox deterministically rejects loopback HTTP (HTTP 403 / `ConnectionRefused` / missing LS env), `agy_new_context.py` persists `sandbox_blocked=true` and exits with `rc=0` so the outer monitor takes over (never requests `BypassSandbox`). Transient single timeouts never lock `sandbox_blocked`.
+3. **Orchestrator Continuation Scope**: `CreateConversation` preserves `gemini-pro-orchestrator*` model IDs faithfully, but has no `mode` parameter; newly spawned sessions start outside UI Plan mode. Both the opening prompt and the old session's `PostInvocation` jump card remind the user to enable Plan mode in the UI if needed.
 
-## 零外部依赖声明
+## Zero External Dependencies
 
-本插件全部脚本（`hook_entry.py`、`_common.py`、`lineage_db.py`、`agy_new_context.py`、`search_lineage.py`）均基于 **纯 Python 3 标准库**（含内置 `sqlite3`、`urllib`、`json`、`pathlib`、`re` 等）编写：
-- 零第三方 Python 包依赖，无需 `pip install`；
-- 零外部二进制工具或远程网络服务依赖；
-- 所有图标与文档资源均为本地纯文本/SVG，无任何外链。
+All plugin scripts (`hook_entry.py`, `_common.py`, `lineage_db.py`, `agy_new_context.py`, `search_lineage.py`) use **pure Python 3 standard library** modules only (`sqlite3`, `urllib`, `json`, `pathlib`, `re`, etc.):
+- Zero third-party Python packages (`pip install` not needed);
+- Zero external binary or remote network dependencies;
+- Local-only text and SVG assets with zero remote URLs.

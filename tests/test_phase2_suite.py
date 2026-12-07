@@ -360,6 +360,8 @@ class Phase2IsolatedTestCase(unittest.TestCase):
         os.environ["ANTIGRAVITY_PROJECT_ID"] = "proj-phase2"
         os.environ.pop("PLUGIN_DATA", None)
         for var in (
+            "AGY_CTX_LANG",
+            "AGY_CTX_VOICE_MODE",
             "AGY_CTX_MIN_BYTES",
             "AGY_CTX_EFFECTIVE_LIMIT",
             "AGY_CTX_TIER1",
@@ -1167,7 +1169,8 @@ class TestHookEntryBlackBox(Phase2IsolatedTestCase):
         self.assertEqual(len(steps), 1)
         warn_text = steps[0]["systemMessage"]["systemMessage"]
         self.assertIn(new_cid, warn_text)
-        self.assertIn("确认", warn_text)
+        self.assertIn("confirm", warn_text.lower())
+        self.assertIn("revisited", warn_text.lower())
 
         # Disk lock deleted AND SQLite lock transitioned to 'revisited'
         self.assertFalse(lock_path.exists(), "Human revisit must delete handed_off.lock")
@@ -1484,7 +1487,7 @@ class TestAgyNewContextTransactions(Phase2IsolatedTestCase):
         self.assertEqual(out["model"], "gemini-pro-orchestrator")
         self.assertTrue(out["orchestrator_enabled"])
         self.assertIn("orchestrator_plan_mode_note", out)
-        self.assertIn("夜间全程静音", out["voice_clause"])
+        self.assertIn("Overnight silent mode", out["voice_clause"])
         self.assertLessEqual(out["anchor_block_chars"], 4000)
 
         # Verify CreateConversation payload (tags, model, title, prompt anchors & silent voice clause)
@@ -1493,7 +1496,7 @@ class TestAgyNewContextTransactions(Phase2IsolatedTestCase):
         payload = create_calls[0]["payload"]
         self.assertEqual(payload["projectId"], "proj-phase2")
         self.assertEqual(payload["model"], "gemini-pro-orchestrator")
-        self.assertIn("(续2)", payload["title"])
+        self.assertIn("(Cont. 2)", payload["title"])
         tags = payload.get("tags") or []
         self.assertIn(f"lineage:{cid}", tags)
         self.assertIn(f"parent:{cid}", tags)
@@ -1506,7 +1509,8 @@ class TestAgyNewContextTransactions(Phase2IsolatedTestCase):
         self.assertIn("严格遵守只读边界", prompt_text)
         self.assertIn("必须通过全部 58 项 Phase 1 回归", prompt_text)
         self.assertIn("search_lineage.py", prompt_text)
-        self.assertIn("夜间全程静音", prompt_text)
+        self.assertIn("Overnight silent mode", prompt_text)
+        self.assertNotIn("Daytime voice alerts", prompt_text)
         self.assertNotIn("白天照常语音提醒", prompt_text)
 
         # Verify canonical archive doc AND original temp doc both have YAML metadata + ancestors + search_cli_path
@@ -2258,9 +2262,10 @@ class TestPhase2RedTeamRegressions(Phase2IsolatedTestCase):
         p_a = self.run_plugin_cli("agy_new_context.py", ["--doc", str(doc_a), "--cid", cid_a])
         self.assertEqual(p_a.returncode, 0, f"{p_a.stderr}\n{p_a.stdout}")
         out_a = self.parse_json(p_a)
-        self.assertIn("夜间全程静音", out_a["voice_clause"])
+        self.assertIn("Overnight silent mode", out_a["voice_clause"])
         prompt_a = self.mock_ls.get_calls("CreateConversation")[0]["payload"]["prompt"][0]["text"]
-        self.assertIn("夜间全程静音", prompt_a)
+        self.assertIn("Overnight silent mode", prompt_a)
+        self.assertNotIn("Daytime voice alerts", prompt_a)
         self.assertNotIn("白天照常语音提醒", prompt_a)
 
         # Subtest B: --voice-mode silent + Orchestrator -> dual Phase 0 Verification 4 notice in final_prompt AND handed_off.lock!
@@ -2282,11 +2287,11 @@ class TestPhase2RedTeamRegressions(Phase2IsolatedTestCase):
         p_b = self.run_plugin_cli("agy_new_context.py", ["--doc", str(doc_b), "--cid", cid_b, "--voice-mode", "silent"])
         self.assertEqual(p_b.returncode, 0, f"{p_b.stderr}\n{p_b.stdout}")
         out_b = self.parse_json(p_b)
-        self.assertIn("夜间全程静音", out_b["voice_clause"])
+        self.assertIn("Overnight silent mode", out_b["voice_clause"])
 
         prompt_b = self.mock_ls.get_calls("CreateConversation")[0]["payload"]["prompt"][0]["text"]
         self.assertIn("Plan mode", prompt_b, "Orchestrator continuation final_prompt must include Phase 0 Verification 4 notice")
-        self.assertIn("夜间全程静音", prompt_b)
+        self.assertIn("Overnight silent mode", prompt_b)
 
         lock_b = json.loads((self.conv_dir(cid_b) / "scratch" / "handed_off.lock").read_text(encoding="utf-8"))
         self.assertIn("Plan mode", lock_b.get("orchestrator_plan_mode_note") or "", "handed_off.lock must carry orchestrator_plan_mode_note for PostInvocation card")
@@ -2486,6 +2491,159 @@ class TestPhase2RedTeamRegressions(Phase2IsolatedTestCase):
         d6 = self.parse_json(p6)
         self.assertTrue(d6["ok"])
         self.assertEqual(d6.get("warnings"), [])
+
+    def test_bilingual_i18n_en_default_vs_zh_cn_hooks_rollover_and_docs(self) -> None:
+        """Verify out-of-the-box English default, zh-CN via thresholds.json/env/CLI, English 6-section docs, and doc cross-links."""
+        # 1. Repository bilingual doc cross-links
+        doc_pairs = (
+            (WORKSPACE_ROOT / "README.md", WORKSPACE_ROOT / "README.zh-CN.md", "README.zh-CN.md", "README.md"),
+            (PLUGIN_ROOT / "README.md", PLUGIN_ROOT / "README.zh-CN.md", "README.zh-CN.md", "README.md"),
+            (
+                WORKSPACE_ROOT / "docs" / "phase0_verification_report.md",
+                WORKSPACE_ROOT / "docs" / "phase0_verification_report.zh-CN.md",
+                "phase0_verification_report.zh-CN.md",
+                "phase0_verification_report.md",
+            ),
+        )
+        for en_path, zh_path, en_expect_link, zh_expect_link in doc_pairs:
+            with self.subTest(doc=en_path.name):
+                self.assertTrue(en_path.is_file(), f"Missing English doc: {en_path}")
+                self.assertTrue(zh_path.is_file(), f"Missing zh-CN doc: {zh_path}")
+                self.assertIn(en_expect_link, en_path.read_text(encoding="utf-8"))
+                self.assertIn(zh_expect_link, zh_path.read_text(encoding="utf-8"))
+
+        # 2. Default English hooks (T1/T2 + PostInvocation jump card)
+        cid_en = "cid-p2-i18n-en"
+        tr_en = self.write_transcript(
+            cid_en,
+            [
+                {"step_index": 0, "source": "USER_EXPLICIT", "type": "USER_INPUT", "status": "DONE", "content": "<USER_REQUEST>\nKeep pure stdlib.\n</USER_REQUEST>"},
+                {"step_index": 1, "source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE", "model": "gemini-4-carbon-high", "input_tokens": 20000, "cache_read_tokens": 345000, "output_tokens": 500, "content": "Done."},
+            ],
+            pad_to_bytes=210000,
+        )
+        p_t1_en = self.run_hook({
+            "hookEventName": "PreInvocation",
+            "conversationId": cid_en,
+            "rootConversationId": cid_en,
+            "artifactDirectoryPath": str(self.conv_dir(cid_en)),
+            "transcriptPath": str(tr_en),
+        })
+        msg_t1_en = self.parse_json(p_t1_en)["injectSteps"][0]["systemMessage"]["systemMessage"]
+        self.assertIn("[Context Budget Notice · T1 Soft Recommendation", msg_t1_en)
+        self.assertIn("ask_question", msg_t1_en)
+        self.assertIn("voice-call.ps1", msg_t1_en)
+
+        # English 6-section handoff doc passes agy_new_context.py with warnings=[]
+        self.mock_ls.add_conversation(cid_en, project_id="proj-phase2", title="Release Sprint", pinned=True)
+        en_doc = self.scratch_dir / "en_six_section.md"
+        en_doc.write_text(
+            "# Handoff Document\n\n"
+            "## 1. Issues Encountered and Resolutions\n- Fixed lock race.\n\n"
+            "## 2. Approaches Considered\n- Stdlib only.\n\n"
+            "## 3. User Requirements & Constraints\n- Never leak personal paths.\n\n"
+            "## 4. Current Progress\n- Runtime i18n implemented.\n\n"
+            "## 5. Pending Next Steps\n- Sync and push.\n\n"
+            "## 6. Hard-to-Reconstruct Details\n- Default window: 512000.\n",
+            encoding="utf-8",
+        )
+        self.mock_ls.reset_calls()
+        p_roll_en = self.run_plugin_cli("agy_new_context.py", ["--doc", str(en_doc), "--cid", cid_en])
+        self.assertEqual(p_roll_en.returncode, 0, f"{p_roll_en.stderr}\n{p_roll_en.stdout}")
+        d_roll_en = self.parse_json(p_roll_en)
+        self.assertEqual(d_roll_en["lang"], "en")
+        self.assertEqual(d_roll_en["warnings"], [])
+        self.assertEqual(d_roll_en["voice_clause"], _common.VOICE_CLAUSE_DAYTIME_EN)
+        self.assertIn("(Cont. 2)", d_roll_en["title"])
+        en_prompt_sent = self.mock_ls.get_calls("CreateConversation")[0]["payload"]["prompt"][0]["text"]
+        self.assertIn("### Gen-0 Root Anchor (Non-Negotiable Constraints)", en_prompt_sent)
+        self.assertIn("Please read the handoff document", en_prompt_sent)
+
+        # PostInvocation jump card in default English
+        p_post_en = self.run_hook({
+            "hookEventName": "PostInvocation",
+            "conversationId": cid_en,
+            "artifactDirectoryPath": str(self.conv_dir(cid_en)),
+            "transcriptPath": str(tr_en),
+        })
+        out_post_en = self.parse_json(p_post_en)
+        self.assertEqual(out_post_en["terminationBehavior"], "terminate")
+        self.assertIn("automatically handed off", out_post_en["injectSteps"][0]["systemMessage"]["metadata"]["user_markdown"])
+
+        # 3. Simplified Chinese via thresholds.json["lang"] = "zh-CN" and --lang zh-CN
+        cfg_file = self.db_path.parent / "thresholds.json"
+        cfg_file.write_text(json.dumps({"lang": "zh-CN"}), encoding="utf-8")
+
+        cid_zh = "cid-p2-i18n-zh"
+        tr_zh = self.write_transcript(
+            cid_zh,
+            [
+                {"step_index": 0, "source": "USER_EXPLICIT", "type": "USER_INPUT", "status": "DONE", "content": "<USER_REQUEST>\n保留中文提示体验。\n</USER_REQUEST>"},
+                {"step_index": 1, "source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE", "model": "gemini-4-carbon-high", "input_tokens": 20000, "cache_read_tokens": 410000, "output_tokens": 500, "content": "阶段完成。"},
+            ],
+            pad_to_bytes=210000,
+        )
+        p_t2_zh = self.run_hook({
+            "hookEventName": "PreInvocation",
+            "conversationId": cid_zh,
+            "rootConversationId": cid_zh,
+            "artifactDirectoryPath": str(self.conv_dir(cid_zh)),
+            "transcriptPath": str(tr_zh),
+        })
+        msg_t2_zh = self.parse_json(p_t2_zh)["injectSteps"][0]["systemMessage"]["systemMessage"]
+        self.assertIn("[上下文预算提醒 · T2 强收尾", msg_t2_zh)
+
+        # Also test AGY_CTX_LANG=zh-CN overriding default and --lang zh-CN on agy_new_context.py (with a dedicated zh-CN 6-section doc)
+        zh_doc = self.scratch_dir / "zh_six_section.md"
+        self.write_handoff_doc(zh_doc)
+        self.mock_ls.add_conversation(cid_zh, project_id="proj-phase2", title="中文主线", pinned=True)
+        self.mock_ls.reset_calls()
+        p_roll_zh = self.run_plugin_cli(
+            "agy_new_context.py",
+            ["--doc", str(zh_doc), "--cid", cid_zh, "--lang", "zh-CN", "--voice-mode", "silent"],
+        )
+        self.assertEqual(p_roll_zh.returncode, 0, f"{p_roll_zh.stderr}\n{p_roll_zh.stdout}")
+        d_roll_zh = self.parse_json(p_roll_zh)
+        self.assertEqual(d_roll_zh["lang"], "zh-CN")
+        self.assertIn("(续2)", d_roll_zh["title"])
+        self.assertEqual(d_roll_zh["voice_clause"], _common.VOICE_CLAUSE_SILENT_ZH)
+        zh_prompt_sent = self.mock_ls.get_calls("CreateConversation")[0]["payload"]["prompt"][0]["text"]
+        self.assertIn("请先完整读取交接文档", zh_prompt_sent)
+        self.assertIn("### Gen-0 根锚点（不可遗忘约束）", zh_prompt_sent)
+        self.assertIn("夜间全程静音，不调用语音播报", zh_prompt_sent)
+
+        # PostInvocation jump card in zh-CN via thresholds.json
+        p_post_zh = self.run_hook({
+            "hookEventName": "PostInvocation",
+            "conversationId": cid_zh,
+            "artifactDirectoryPath": str(self.conv_dir(cid_zh)),
+            "transcriptPath": str(tr_zh),
+        })
+        self.assertIn(
+            "此会话已自动交接并续建新会话",
+            self.parse_json(p_post_zh)["injectSteps"][0]["systemMessage"]["metadata"]["user_markdown"],
+        )
+
+        # PreInvocation revisit notice in zh-CN via AGY_CTX_LANG=zh-CN (step_index > pad_to_bytes committed_step 99990)
+        cfg_file.unlink()
+        self.write_transcript(
+            cid_zh,
+            [
+                {"step_index": 0, "source": "USER_EXPLICIT", "type": "USER_INPUT", "status": "DONE", "content": "<USER_REQUEST>\n保留中文提示体验。\n</USER_REQUEST>"},
+                {"step_index": 1, "source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE", "model": "gemini-4-carbon-high", "input_tokens": 20000, "cache_read_tokens": 410000, "output_tokens": 500, "content": "阶段完成。"},
+                {"step_index": 100005, "source": "USER_EXPLICIT", "type": "USER_INPUT", "status": "DONE", "content": "<USER_REQUEST>\n我回来查一下历史\n</USER_REQUEST>"},
+            ],
+        )
+        p_rev_zh = self.run_hook(
+            {
+                "hookEventName": "PreInvocation",
+                "conversationId": cid_zh,
+                "artifactDirectoryPath": str(self.conv_dir(cid_zh)),
+                "transcriptPath": str(self.transcript_path(cid_zh)),
+            },
+            extra_env={"AGY_CTX_LANG": "zh-CN"},
+        )
+        self.assertIn("确认", self.parse_json(p_rev_zh)["injectSteps"][0]["systemMessage"]["systemMessage"])
 
 
 if __name__ == "__main__":

@@ -396,6 +396,19 @@ class IsolatedTestCase(unittest.TestCase):
         os.environ["ANTIGRAVITY_CONVERSATION_ID"] = "cid-monitor-self"
         os.environ["ANTIGRAVITY_PROJECT_ID"] = "proj-alpha"
         os.environ.pop("PLUGIN_DATA", None)
+        for var in (
+            "AGY_CTX_LANG",
+            "AGY_CTX_VOICE_MODE",
+            "AGY_CTX_MIN_BYTES",
+            "AGY_CTX_EFFECTIVE_LIMIT",
+            "AGY_CTX_TIER1",
+            "AGY_CTX_TIER2",
+            "AGY_CTX_MIN_FLOOR",
+            "AGY_CTX_OUTER_THRESHOLD",
+            "AGY_CTX_OUTER_FORCE_THRESHOLD",
+            "ANTIGRAVITY_THRESHOLDS_FILE",
+        ):
+            os.environ.pop(var, None)
 
     def tearDown(self) -> None:
         try:
@@ -416,6 +429,12 @@ class IsolatedTestCase(unittest.TestCase):
         env["ANTIGRAVITY_CONVERSATION_ID"] = "cid-monitor-self"
         env["ANTIGRAVITY_PROJECT_ID"] = "proj-alpha"
         env.pop("PLUGIN_DATA", None)
+        for var in (
+            "AGY_CTX_LANG",
+            "AGY_CTX_VOICE_MODE",
+            "ANTIGRAVITY_THRESHOLDS_FILE",
+        ):
+            env.pop(var, None)
         if extra:
             env.update(extra)
         return env
@@ -3109,12 +3128,12 @@ class TestRedTeamSentinelAndCli(IsolatedTestCase):
         slot = self.make_slot(name="s_voice", cid=cid, root_lineage_id="lin_voice", status="handoff_requested")
         self.write_basic_state(silent_mode=False, slots=[slot])
 
-        # Switch to silent mode -> updates monitor-state.json AND syncs lineage.sqlite.voice_clause
+        # Switch to silent mode -> updates monitor-state.json AND syncs lineage.sqlite.voice_clause (default lang=en)
         p_mode = self.run_cli("handoff_helper.py", ["mode", "--state", str(self.state_path), "silent"])
         self.assertEqual(p_mode.returncode, 0, p_mode.stderr)
         lin_after_mode = lineage_db.get_session_lineage(cid, db_path=self.db_path)
         assert lin_after_mode is not None
-        self.assertIn("夜间全程静音", lin_after_mode.get("voice_clause") or "")
+        self.assertIn("Overnight silent mode", lin_after_mode.get("voice_clause") or "")
 
         out_prompt = self.scratch_dir / "voice_reconciled.txt"
         p_bp = self.run_cli(
@@ -3125,9 +3144,10 @@ class TestRedTeamSentinelAndCli(IsolatedTestCase):
         bp_json = self.parse_stdout_json(p_bp)
         text = out_prompt.read_text(encoding="utf-8")
 
-        # Zero daytime contradiction; silent clause present; lineage & doc header unconditionally present; anchor block <= 4000
-        self.assertNotIn("白天照常语音提醒", text, "Conflicting daytime voice clause survived silent mode switch!")
-        self.assertIn("夜间全程静音", text)
+        # Zero daytime contradiction (both Chinese & English daytime clauses reconciled away); silent clause present; anchor block <= 4000
+        self.assertNotIn("白天照常语音提醒", text, "Conflicting Chinese daytime voice clause survived silent mode switch!")
+        self.assertNotIn("Daytime voice alerts enabled", text, "Conflicting English daytime voice clause survived silent mode switch!")
+        self.assertIn("Overnight silent mode", text)
         self.assertIn("lin_voice", text)
         self.assertIn(str(doc), text)
         self.assertLessEqual(bp_json["anchor_block_chars"], 4000)
@@ -3492,13 +3512,13 @@ class TestRedTeamSentinelAndCli(IsolatedTestCase):
         self.assertEqual(p_mode_silent.returncode, 0, p_mode_silent.stderr)
         g3_lin_silent = lineage_db.get_session_lineage(g3, db_path=self.db_path)
         assert g3_lin_silent is not None
-        self.assertIn("夜间全程静音", g3_lin_silent.get("voice_clause") or "", "cmd_mode must sync un-adopted leaf Gen 3 to silent")
+        self.assertIn("Overnight silent mode", g3_lin_silent.get("voice_clause") or "", "cmd_mode must sync un-adopted leaf Gen 3 to silent")
 
         p_mode_day = self.run_cli("handoff_helper.py", ["mode", "--state", str(self.state_path), "daytime"])
         self.assertEqual(p_mode_day.returncode, 0, p_mode_day.stderr)
         g3_lin_day = lineage_db.get_session_lineage(g3, db_path=self.db_path)
         assert g3_lin_day is not None
-        self.assertIn("白天照常语音提醒", g3_lin_day.get("voice_clause") or "", "cmd_mode must sync un-adopted leaf Gen 3 back to daytime")
+        self.assertIn("Daytime voice alerts enabled", g3_lin_day.get("voice_clause") or "", "cmd_mode must sync un-adopted leaf Gen 3 back to daytime")
 
     def test_default_outer_thresholds_450k_512k_and_thresholds_json_786k_override(self) -> None:
         self.assertEqual(_common.DEFAULT_THRESHOLD, 450000)
@@ -3621,6 +3641,130 @@ class TestRedTeamSentinelAndCli(IsolatedTestCase):
         prep_786 = self.parse_stdout_json(p_prep_786)
         self.assertIn("560k", prep_786["template_a"])
         self.assertIn("640k", prep_786["template_a"])
+
+    def test_bilingual_i18n_en_default_zh_cn_overrides_english_six_sections_and_anchors(self) -> None:
+        # 1. normalize_lang & resolve_runtime_lang precedence: cli > AGY_CTX_LANG > thresholds.json["lang"] > "en"
+        self.assertEqual(_common.DEFAULT_LANG, "en")
+        for alias in ("zh", "zh-cn", "zh_CN", "ZH-HANS", "cn"):
+            self.assertEqual(_common.normalize_lang(alias), "zh-CN")
+        for other in (None, "", "en", "en-US", "fr"):
+            self.assertEqual(_common.normalize_lang(other), "en")
+
+        self.assertEqual(_common.resolve_runtime_lang(db_path=self.db_path), "en")
+        cfg_file = self.db_path.parent / "thresholds.json"
+        cfg_file.write_text(json.dumps({"lang": "zh-CN", "tier1": 350000}), encoding="utf-8")
+        self.assertEqual(_common.resolve_runtime_lang(db_path=self.db_path), "zh-CN")
+        self.assertEqual(_common.load_threshold_profile(self.db_path)["tier1"], 350000)
+        with mock.patch.dict(os.environ, {"AGY_CTX_LANG": "en"}, clear=False):
+            self.assertEqual(_common.resolve_runtime_lang(db_path=self.db_path), "en")
+            self.assertEqual(_common.resolve_runtime_lang(cli_lang="zh", db_path=self.db_path), "zh-CN")
+        cfg_file.unlink()
+
+        # 2. Bilingual continuation suffix stripping & formatting (never stacks mixed suffixes)
+        self.assertEqual(_common.format_continuation_title("Core Task (续2)", 3, lang="en"), "Core Task (Cont. 3)")
+        self.assertEqual(_common.format_continuation_title("Core Task (Cont. 3)", 4, lang="zh-CN"), "Core Task (续4)")
+        self.assertEqual(_common.strip_continuation_suffix("Core Task (续2) (Cont. 3)"), "Core Task")
+
+        # 3. English 6-section handoff validation (numbered, Section N:, and unnumbered semantic headings)
+        en_numbered = self.handoffs_dir / "en_numbered.md"
+        en_numbered.write_text(
+            "# Session Handoff\n\n"
+            "## 1. Issues Encountered and Resolutions\n- Fixed lock contention.\n\n"
+            "## Section 2: Approaches Considered\n- Chose stdlib SQLite WAL.\n\n"
+            "## 3) User Requirements & Constraints\n- Never edit global config.\n\n"
+            "## Part 4 - Current Progress\n- Implemented core i18n.\n\n"
+            "## 5. Pending Next Steps\n- Push and verify CI.\n\n"
+            "## 6. Hard-to-Reconstruct Details & Paths\n- Commit a1f98fb.\n",
+            encoding="utf-8",
+        )
+        val_en_num = _common.validate_handoff_doc(en_numbered, require_six_sections=True)
+        self.assertTrue(val_en_num["valid"], val_en_num)
+        self.assertEqual(val_en_num["sections_found"], [1, 2, 3, 4, 5, 6])
+
+        en_semantic = self.handoffs_dir / "en_semantic.md"
+        en_semantic.write_text(
+            "# Handoff Summary\n\n"
+            "## Challenges & Blockers\n- Resolved timeout.\n\n"
+            "## Alternatives & Proposals\n- Rejected FTS5.\n\n"
+            "## User Decisions & Boundaries\n- Strictly read-only audit.\n\n"
+            "## Completed Progress\n- Stage A done.\n\n"
+            "## Open Items & Next Steps\n- Run tests.\n\n"
+            "## Exact References & Links\n- Path: tests/test_phase1_suite.py.\n",
+            encoding="utf-8",
+        )
+        val_en_sem = _common.validate_handoff_doc(en_semantic, require_six_sections=True)
+        self.assertTrue(val_en_sem["valid"], val_en_sem)
+        self.assertEqual(val_en_sem["sections_found"], [1, 2, 3, 4, 5, 6])
+
+        # 4. English anchor noise filtering vs constraint/authorization preservation
+        en_entries = [
+            {"step_index": 0, "type": "USER_INPUT", "content": "<USER_REQUEST>\nStrictly read-only research first; must not modify production.\n</USER_REQUEST>"},
+            {"step_index": 1, "type": "USER_INPUT", "content": "<USER_REQUEST>\nok\n</USER_REQUEST>"},
+            {"step_index": 2, "type": "USER_INPUT", "content": "<USER_REQUEST>\nthanks, go ahead\n</USER_REQUEST>"},
+            {"step_index": 3, "type": "USER_INPUT", "content": "<USER_REQUEST>\n[Session Monitor Notice] [handoff-req:hreq_en000001] Wrap up\n</USER_REQUEST>"},
+            {"step_index": 4, "type": "USER_INPUT", "content": "<USER_REQUEST>\nYour previous step was interrupted by an API/network error. Please resume.\n</USER_REQUEST>"},
+            {"step_index": 5, "type": "USER_INPUT", "content": "<USER_REQUEST>\napproved, start now\n</USER_REQUEST>"},
+            {"step_index": 6, "type": "USER_INPUT", "content": "<USER_REQUEST>\nNever push secrets; must keep stdlib only.\n</USER_REQUEST>"},
+        ]
+        anc_en = _common.extract_structured_anchors(en_entries, max_recent=2, lang="en")
+        rendered_en = _extract_anchor_rendered_text(anc_en)
+        self.assertIn("### Gen-0 Root Anchor (Non-Negotiable Constraints)", rendered_en)
+        self.assertIn("### Recent Substantive Directives", rendered_en)
+        self.assertIn("approved, start now", rendered_en)
+        self.assertIn("Never push secrets", rendered_en)
+        self.assertNotIn("thanks, go ahead", rendered_en)
+        self.assertNotIn("[Session Monitor Notice]", rendered_en)
+        self.assertNotIn("API/network error", rendered_en)
+
+        # 5. CLI bilingual end-to-end: default en vs --lang zh-CN & AGY_CTX_LANG=zh-CN & thresholds.json
+        cid = "cid-i18n-cli"
+        self.mock_ls.add_conversation("cid-monitor-self", project_id="proj-alpha", title="Monitor")
+        self.mock_ls.add_conversation(cid, project_id="proj-alpha", title="Release Task", pinned=True)
+        self.write_transcript(
+            cid,
+            [
+                {"step_index": 0, "type": "USER_INPUT", "content": "<USER_REQUEST>\nKeep zero dependencies.\n</USER_REQUEST>"},
+                {"step_index": 1, "type": "PLANNER_RESPONSE", "status": "DONE", "model": "gemini-4-carbon-high", "input_tokens": 20000, "cache_read_tokens": 440000, "output_tokens": 400, "content": f"Doc: `{en_numbered}`"},
+            ],
+        )
+        self.write_basic_state(slots=[self.make_slot(name="s_i18n", cid=cid, label="Release Task")])
+
+        # Default English prepare-handoff
+        p_en = self.run_cli("handoff_helper.py", ["prepare-handoff", "--state", str(self.state_path), "s_i18n"])
+        self.assertEqual(p_en.returncode, 0, p_en.stderr)
+        d_en = self.parse_stdout_json(p_en)
+        self.assertEqual(d_en["lang"], "en")
+        self.assertIn("[Session Monitor Notice]", d_en["template_a"])
+        self.assertNotIn("\n", d_en["template_b"])
+        self.assertEqual(d_en["voice_clause"], _common.VOICE_CLAUSE_DAYTIME_EN)
+
+        # Explicit --lang zh-CN prepare-handoff
+        p_zh = self.run_cli("handoff_helper.py", ["prepare-handoff", "--state", str(self.state_path), "s_i18n", "--lang", "zh-CN"])
+        self.assertEqual(p_zh.returncode, 0, p_zh.stderr)
+        d_zh = self.parse_stdout_json(p_zh)
+        self.assertEqual(d_zh["lang"], "zh-CN")
+        self.assertIn("[受用户委托的会话监控通知]", d_zh["template_a"])
+        self.assertNotIn("\n", d_zh["template_b"])
+        self.assertEqual(d_zh["voice_clause"], _common.VOICE_CLAUSE_DAYTIME_ZH)
+
+        # AGY_CTX_LANG=zh-CN build-prompt & mode & spawn
+        out_zh = self.scratch_dir / "prompt_zh.txt"
+        p_bp_zh = self.run_cli(
+            "handoff_helper.py",
+            ["build-prompt", "--state", str(self.state_path), "s_i18n", "--out", str(out_zh), "--handoff-doc", str(en_numbered)],
+            extra_env={"AGY_CTX_LANG": "zh-CN"},
+        )
+        self.assertEqual(p_bp_zh.returncode, 0, p_bp_zh.stderr)
+        zh_prompt = out_zh.read_text(encoding="utf-8")
+        self.assertIn("血缘链 ID", zh_prompt)
+        self.assertIn("白天照常语音提醒", zh_prompt)
+
+        p_sp_zh = self.run_cli(
+            "handoff_helper.py",
+            ["spawn", "--state", str(self.state_path), "s_i18n", str(out_zh), "--handoff-doc", str(en_numbered), "--lang", "zh-CN"],
+        )
+        self.assertEqual(p_sp_zh.returncode, 0, p_sp_zh.stderr)
+        self.assertIn("(续2)", self.parse_stdout_json(p_sp_zh)["title"])
 
 
 if __name__ == "__main__":

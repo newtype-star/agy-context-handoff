@@ -1,56 +1,60 @@
 # AGY Context Handoff (`agy-context-handoff` + `session-handoff-monitor`)
 
+**English** | [简体中文](./README.zh-CN.md)
+
 [![CI](https://github.com/newtype-star/agy-context-handoff/actions/workflows/ci.yml/badge.svg)](https://github.com/newtype-star/agy-context-handoff/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE)
-[![Python 3.10+ Stdlib Only](https://img.shields.io/badge/Python-3.10%2B%20Stdlib%20Only-green.svg)](#快速安装)
+[![Python 3.10+ Stdlib Only](https://img.shields.io/badge/Python-3.10%2B%20Stdlib%20Only-green.svg)](#quick-install)
 
 > Dual-layer context lifecycle management, transactional zero-focus-steal session rollover, and on-demand multi-generation transcript search for **Google Antigravity** — pure Python 3 standard library, zero external dependencies.
 
-面向 **Google Antigravity** 的双层上下文交接与跨代会话续接方案：通过**内层语义断点免抢鼠键自动换窗（C-Lite 插件）+ 外层零 Token 后台兜底（V2.1 哨兵）+ SQLite WAL 三阶段 CAS 租约锁 + 跨代原始日志按需检索**，在不破坏前缀缓存（Prompt Cache）的前提下，让长程开发任务稳定跨越多代上下文窗口。
+Keep long-running **Google Antigravity** coding and research sessions reliable across multiple context windows without breaking Prompt Cache or stealing mouse/keyboard focus: **an inner semantic-breakpoint plugin (`agy-context-handoff` C-Lite) + an outer zero-token sentinel (`session-handoff-monitor` V2.1) + a shared SQLite WAL 3-phase CAS lease lock + on-demand cross-generation transcript search**.
 
 ---
 
-## 核心特性
+## Core Features
 
-- **双事件 fail-open 轻量插件（`agy-context-handoff`）**：
-  - 仅注册 `PreInvocation` 与 `PostInvocation`（零 `PreToolUse`、零 `SessionStart`，彻底规避 `{}` fail-closed 误拦截）；
-  - 子代理/Swarm Worker（`rootConversationId != conversationId`）、监控会话（`monitor_role.flag`）以及 `< 200 KB` 日常短对话直接短路退出；
-  - 离散两档预算提醒（每代正常至多注入两次），遇到活跃 Swarm 或 Orchestrator 只读规划轮（`in_plan_mode`）时先收敛清理，不输出矛盾指令。
-- **免抢鼠键事务型换窗（`agy_new_context.py`）**：
-  - 经 `run_command` 走本地 `ConversationService` HTTP API 完成续建、模型保真、置顶切换，不动物理鼠标键盘、锁屏可用；
-  - 自动写入统一 `handoff_schema: "2.1"` YAML 元数据、完整祖先清单以及 4,000 字符封顶的结构化运行锚点（永久保留 Gen-0 初始目标与近期实质约束）；
-  - 提交后 `PostInvocation` 自动终止旧循环并在旧会话末尾渲染可点击的新会话跳转卡片 `[标题](conversation://<new_cid>)`；人工回到旧会话发新消息时自动标为 `revisited` 放行只读追问并默认阻止误分叉（需显式 `--allow-branch`）。
-- **三阶段 CAS 租约锁与外层零 Token 兜底（`session-handoff-monitor` V2.1）**：
-  - 内外层共享单库 `~/.gemini/config/plugin-data/agy-context-handoff/lineage.sqlite`（WAL 模式、`BEGIN IMMEDIATE` 原子锁：`preparing (60s + PID)` → `created` → `committed`），彻底消除并发双开与崩溃重复建窗；
-  - 外层每 30 秒零 Token 轮询：感知内层换窗自动避让与 `SLOT_ADOPT` 传递追平；遇到 Terminal Sandbox 拦截、模型拖延或 429/硬配额异常时自动兜底恢复。
-- **跨代原始日志按需回查（`search_lineage.py`）**：
-  - 零常驻进程，直接流式检索整条血缘链所有祖先的合并日志 `transcript_full.jsonl`（天然支持 `<3` 字中文与正则，不依赖按 100 KiB 切分的 `chunks/*.jsonl`），支持按步号精确回读并按字符预算截断。
-- **纯 Python 3 标准库**：零 `pip install` 依赖、零外部二进制依赖。
+- **2-Event Fail-Open Inner Plugin (`agy-context-handoff`)**:
+  - Registers only `PreInvocation` and `PostInvocation` (zero `PreToolUse`, zero `SessionStart` — avoiding Antigravity's `{}` fail-closed denial behavior);
+  - Short-circuits subagents / Swarm workers (`rootConversationId != conversationId`), monitor sessions (`monitor_role.flag`), and small `< 200 KB` transcripts with minimal overhead;
+  - Bounded discrete budget reminders (at most twice per generation: T1 soft recommendation, T2 mandatory wrap-up), cleanly separating active Swarm / Orchestrator read-only plan-turn (`in_plan_mode`) convergence alerts from formal rollover commands.
+- **Zero-Focus-Steal Transactional Rollover (`agy_new_context.py`)**:
+  - Invoked by the agent via `run_command` against the local `ConversationService` HTTP API to preserve model identity, rotate pins, and spawn the continuation session — no physical mouse/keyboard automation, works while the screen is locked;
+  - Archives the 6-section handoff document (supporting both English and Chinese section headings), injects unified `handoff_schema: "2.1"` YAML metadata + full ancestor chain, and appends a capped (<= 4,000 chars) structured runtime anchor block preserving Gen-0 constraints and recent directives;
+  - After commit, `PostInvocation` terminates the old loop cleanly and renders a clickable jump card `[Title](conversation://<new_cid>)` via `metadata.user_markdown` (never `errorMessage`). Human revisits to old sessions automatically mark the lock `revisited`, unlock read-only Q&A, and block accidental branching unless `--allow-branch` is passed.
+- **3-Phase CAS Lease Lock & Zero-Token Outer Fallback (`session-handoff-monitor` V2.1)**:
+  - Both layers share `~/.gemini/config/plugin-data/agy-context-handoff/lineage.sqlite` (SQLite WAL + `BEGIN IMMEDIATE` CAS: `preparing (60s + PID)` -> `created` -> `committed`) to eliminate duplicate windows and crash re-spawns;
+  - Polls every 30 s with zero token usage: detects inner commits via `SLOT_ADOPT` transitive catch-up, backs off while inner locks are active, and steps in automatically for Terminal Sandbox blocks, stalled sessions, transient HTTP 429 retries, or weekly hard-quota alerts.
+- **On-Demand Cross-Generation Transcript Search (`search_lineage.py`)**:
+  - Zero daemon processes: streams merged `transcript_full.jsonl` files across all ancestor generations (supports regex, short CJK queries, and exact `[start, end]` step-range reads with character budget caps; never touches non-line-aligned `chunks/*.jsonl`).
+- **English-by-Default with Optional Simplified Chinese (`zh-CN`)**:
+  - Defaults to English (`"en"`) out of the box; switch runtime prompts, hooks, anchors, and templates to Simplified Chinese via `thresholds.json`, `AGY_CTX_LANG`, or `--lang`.
+- **Pure Python 3 Standard Library**: Zero `pip install` packages and zero external binaries.
 
 ---
 
-## 架构总览
+## Architecture Overview
 
 ```mermaid
 flowchart TB
-    subgraph Inner["内层 · agy-context-handoff 插件（语义断点主动换窗）"]
-        H1["PreInvocation Hook: 短路豁免 + T1/T2 离散提醒 + 回访分流"]
-        CLI["agy_new_context.py: 硬门禁 -> 六项校验 -> CreateConversation -> 置顶"]
-        H2["PostInvocation Hook: 见 handed_off.lock 停旧循环 + 渲染跳转卡"]
+    subgraph Inner["Inner Layer · agy-context-handoff Plugin (Proactive Breakpoint Rollover)"]
+        H1["PreInvocation Hook: Exemptions + T1/T2 Reminders + Revisit Routing"]
+        CLI["agy_new_context.py: Pre-Flight Gates -> 6-Section Check -> CreateConversation -> Pin Swap"]
+        H2["PostInvocation Hook: Detect handed_off.lock -> Terminate Old Loop + Render Jump Card"]
         H1 --> CLI --> H2
     end
 
-    subgraph Shared["共享状态总线（纯标准库 SQLite WAL）"]
-        DB["lineage.sqlite: 谱系表 + 3 阶段 CAS 租约锁"]
-        DOC["handoffs/root/genN.md: YAML 2.1 + 祖先链 + 结构化根锚点"]
-        SRCH["search_lineage.py: 按需流式回查全量祖先 transcript_full.jsonl"]
+    subgraph Shared["Shared State Bus (Stdlib SQLite WAL)"]
+        DB["lineage.sqlite: Multi-Gen Lineage Ledger + 3-Phase CAS Lease Lock"]
+        DOC["handoffs/root/genN.md: YAML 2.1 + Ancestors + Structured Gen-0 Anchors"]
+        SRCH["search_lineage.py: On-Demand Streaming Search Across Ancestor transcript_full.jsonl"]
         DOC --> SRCH
     end
 
-    subgraph Outer["外层 · session-handoff-monitor V2.1（零 Token 后台兜底）"]
-        SENT["sentinel.py: 每 30s 轮询 · 锁避让 · 兜底触发 · 硬强注"]
-        ADOPT["SLOT_ADOPT: 感知内层提交自动追平新代 CID"]
-        HELP["handoff_helper.py: 兜底 /handoff · 429/配额恢复 · 监控自续命"]
+    subgraph Outer["Outer Layer · session-handoff-monitor V2.1 (Zero-Token Fallback)"]
+        SENT["sentinel.py: 30s Poller · Lock Backoff · Fallback Trigger · Force-Inject"]
+        ADOPT["SLOT_ADOPT: Transitive Catch-Up to Latest Leaf Generation"]
+        HELP["handoff_helper.py: Fallback /handoff · 429/Quota Handling · Monitor Self-Handoff"]
         SENT --> ADOPT --> HELP
     end
 
@@ -63,26 +67,40 @@ flowchart TB
 
 ---
 
-## 默认上下文阈值（开箱适配标准 512K 窗口）
+## Default Context Thresholds (512K Standard Window)
 
-水位统一取最新一条 `PLANNER_RESPONSE` 的 `input_tokens + cache_read_tokens`。默认参数面向标准 **512K** Antigravity 上下文窗口（基于 1,406 份真实会话与 40,378 次调用的缓存命中与自然收尾统计校准）：
+Context watermark is measured as `input_tokens + cache_read_tokens` from the latest `PLANNER_RESPONSE`. Defaults target standard **512K** Antigravity windows (calibrated against 1,406 real sessions and 40,378 turns):
 
-| 阶段 / 门限 | 512K 默认值 | 环境变量 / 配置键 | 说明 |
+| Stage / Gate | 512K Default | Env Var / Config Key | Purpose |
 | :--- | :---: | :--- | :--- |
-| **Hook 体积短路** | **`200 KB`** | `AGY_CTX_MIN_BYTES` / `min_bytes` | 日志小于 200 KB 时 `PreInvocation` 直接跳过 |
-| **主动换窗下限** | **`220k`** | `AGY_CTX_MIN_FLOOR` / `min_floor` | 防止低水位早切损毁高缓存（`--force-manual` 可绕过） |
-| **内层 T1 软建议** | **`350k`** (68%) | `AGY_CTX_TIER1` / `tier1` | 避开中程自然收尾任务；阶段完成且余量大时主动换窗 |
-| **内层 T2 强收尾** | **`420k`** (82%) | `AGY_CTX_TIER2` / `tier2` | 不再新开阶段，收尾当前一步即写交接文档换窗（留 30k 缓冲） |
-| **外层兜底触发** | **`450k`** (88%) | `AGY_CTX_OUTER_THRESHOLD` / `outer_threshold` | 内层未切走时外层接管 `/handoff`；监控自身也在此自续命 |
-| **外层硬强制注入** | **`512k`** (100%) | `AGY_CTX_OUTER_FORCE_THRESHOLD` / `outer_force_inject_threshold` | 排队未消费且超限时可重试强制注入（最多 3 次） |
-| **小窗口自动缩放** | `0.68 / 0.82` | `AGY_CTX_EFFECTIVE_LIMIT` / `effective_limit` | 有效窗口小于基准上限时（如 200k 模型），T1/T2 自动按比例下调 |
+| **Hook Size Short-Circuit** | **`200 KB`** | `AGY_CTX_MIN_BYTES` / `min_bytes` | Skip `PreInvocation` immediately for small transcripts |
+| **Min Rollover Floor** | **`220k`** | `AGY_CTX_MIN_FLOOR` / `min_floor` | Prevent premature rollovers from burning prompt cache (`--force-manual` overrides) |
+| **Inner T1 Soft Notice** | **`350k`** (68%) | `AGY_CTX_TIER1` / `tier1` | Suggest rolling over only after completing a phase when substantial work remains |
+| **Inner T2 Mandatory Wrap-Up** | **`420k`** (82%) | `AGY_CTX_TIER2` / `tier2` | Wrap up current atomic step and roll over immediately (30k buffer before outer) |
+| **Outer Fallback Trigger** | **`450k`** (88%) | `AGY_CTX_OUTER_THRESHOLD` / `outer_threshold` | Outer sentinel triggers `/handoff` if inner did not roll over; monitor self-handoff point |
+| **Outer Hard Force-Inject** | **`512k`** (100%) | `AGY_CTX_OUTER_FORCE_THRESHOLD` / `outer_force_inject_threshold` | Retryable force-inject (up to 3 attempts) if queued handoff is unconsumed |
+| **Small-Window Auto-Scale** | `0.68 / 0.82` | `AGY_CTX_EFFECTIVE_LIMIT` / `effective_limit` | Automatically scales T1/T2 down proportionally for smaller models (e.g. 200k) |
 
-### 大窗口自定义配置（例如关闭自动压缩 + 786K 窗口）
+---
 
-如果你的环境关闭了原生自动压缩并拥有更大窗口（如 `786k`），**无需修改任何源码**，只需在 `~/.gemini/config/plugin-data/agy-context-handoff/thresholds.json` 写入配置文件，内外层脚本会自动加载（优先级：`AGY_CTX_*` 环境变量 > `thresholds.json` > 内置 512K 默认值）：
+## Language & Large-Window Configuration (`thresholds.json`)
+
+Both runtime language and context thresholds can be customized **without editing any source files** via `~/.gemini/config/plugin-data/agy-context-handoff/thresholds.json`.
+
+### Language Resolution Priority
+
+1. Explicit CLI flag: `--lang en` or `--lang zh-CN` (aliases `zh`, `zh-cn`, `zh_cn`, `zh-hans`, `cn` all normalize to `zh-CN`)
+2. Environment variable: `AGY_CTX_LANG=zh-CN` (or `en`)
+3. Config file: `"lang": "zh-CN"` in `~/.gemini/config/plugin-data/agy-context-handoff/thresholds.json`
+4. Built-in default: `"en"`
+
+### Example: Simplified Chinese + 786K Window (e.g. Native Auto-Compaction Disabled)
+
+Threshold resolution priority is `AGY_CTX_*` env vars > `thresholds.json` > built-in 512K defaults:
 
 ```json
 {
+  "lang": "zh-CN",
   "effective_limit": 786000,
   "tier1": 450000,
   "tier2": 512000,
@@ -93,15 +111,17 @@ flowchart TB
 }
 ```
 
+If you only want Simplified Chinese with the default 512K thresholds, write `{"lang": "zh-CN"}` to `thresholds.json`.
+
 ---
 
-## 快速安装
+## Quick Install
 
-依赖要求：**Python 3.10+**（纯标准库，无需安装任何第三方包）。
+Requirement: **Python 3.10+** (standard library only; no `pip install` required).
 
-### 1. 安装内层插件 `agy-context-handoff`（核心推荐）
+### 1. Install the Inner Plugin `agy-context-handoff` (Recommended)
 
-将仓库内的 `agy-context-handoff/` 复制到 Antigravity 全局插件目录（排除 `__pycache__`）：
+Copy `agy-context-handoff/` to Antigravity's global plugins directory (excluding `__pycache__`):
 
 **Windows (PowerShell):**
 ```powershell
@@ -114,11 +134,11 @@ mkdir -p ~/.gemini/config/plugins
 cp -R ./agy-context-handoff ~/.gemini/config/plugins/agy-context-handoff
 ```
 
-安装后无需重启 Antigravity，可在对话或 Customizations 页面点击 `customization://agy-context-handoff` 实时启停（**请勿手动修改 `~/.gemini/config/config.json`**）。
+No restart is required. Toggle the plugin live via `customization://agy-context-handoff` in Antigravity (**never edit `~/.gemini/config/config.json` manually**).
 
-### 2. 安装外层零 Token 监控技能 `session-handoff-monitor`（可选兜底）
+### 2. Install the Outer Zero-Token Monitor Skill `session-handoff-monitor` (Optional Fallback)
 
-如需通宵无人值守监控、多会话统一监管、429 异常自愈与 450k/512k 兜底：
+For unattended overnight supervision, multi-session tracking, HTTP 429 recovery, and 450k/512k fallback:
 
 **Windows (PowerShell):**
 ```powershell
@@ -133,82 +153,86 @@ cp -R ./session-handoff-monitor ~/.gemini/config/skills/session-handoff-monitor
 
 ---
 
-## 常用 CLI 示例
+## Common CLI Examples
 
-### 跨代原始日志检索与精确回读
+### Cross-Generation Transcript Search & Exact Step Read
 
 ```bash
-# 沿交接文档 YAML 祖先链跨代搜索关键词（支持正则与 <3 字中文）
+# Stream-search across all ancestor generations linked from a handoff doc
 python -X utf8 ~/.gemini/config/plugins/agy-context-handoff/scripts/search_lineage.py search \
   --doc "~/.gemini/antigravity/handoffs/<root_lineage_id>/gen1.md" \
-  --query "关键报错" --max-hits 20
+  --query "KeyError" --max-hits 20
 
-# 按步号闭区间精确回读原始输入、工具调用与输出（默认剥离 thinking）
+# Read an exact inclusive [start, end] step range (strips internal thinking by default)
 python -X utf8 ~/.gemini/config/plugins/agy-context-handoff/scripts/search_lineage.py read \
   --cid "<target_cid>" --start 12 --end 18 --max-chars 12000
 ```
 
-### 手动触发事务型换窗
+### Manual Transactional Rollover
 
 ```bash
-# 低于 220k 如确需手动换窗，可显式加 --force-manual
+# Pass --force-manual to bypass the 220k floor; pass --lang zh-CN for Simplified Chinese output
 python -X utf8 ~/.gemini/config/plugins/agy-context-handoff/scripts/agy_new_context.py \
   --doc "~/.gemini/antigravity/handoffs/<root_lineage_id>/gen1.md" --force-manual
 ```
 
 ---
 
-## 目录结构
+## Repository Layout
 
 ```text
 .
-├── agy-context-handoff/               # 内层 C-Lite 插件（复制到 ~/.gemini/config/plugins/）
-│   ├── plugin.json                    # 官方白名单字段插件清单
-│   ├── hooks.json                     # 双事件 Hook（仅 PreInvocation + PostInvocation）
-│   ├── hooks/hook_entry.py            # fail-open 感知、提醒与回访分流入口
+├── README.md                          # English overview (default)
+├── README.zh-CN.md                    # Simplified Chinese overview
+├── agy-context-handoff/               # Inner C-Lite plugin (copy to ~/.gemini/config/plugins/)
+│   ├── plugin.json                    # Official whitelist plugin manifest
+│   ├── hooks.json                     # 2-event hook config (PreInvocation + PostInvocation only)
+│   ├── README.md / README.zh-CN.md    # Plugin documentation (English default + zh-CN)
+│   ├── hooks/hook_entry.py            # Fail-open budget notice, jump card & revisit router
 │   ├── scripts/
-│   │   ├── _common.py                 # 共享核心（与外层技能严格 SHA-256 同步）
-│   │   ├── lineage_db.py              # SQLite WAL 血缘表与 3 阶段 CAS 租约锁
-│   │   ├── agy_new_context.py         # 事务型内层换窗器 CLI
-│   │   └── search_lineage.py          # 跨代原始日志流式检索与按步精读 CLI
+│   │   ├── _common.py                 # Shared core (SHA-256 identical with outer skill)
+│   │   ├── lineage_db.py              # SQLite WAL lineage ledger & 3-phase CAS lease lock
+│   │   ├── agy_new_context.py         # Transactional inner rollover CLI
+│   │   └── search_lineage.py          # Cross-generation transcript search & step-range reader
 │   └── skills/context-handoff/SKILL.md
-├── session-handoff-monitor/           # 外层 V2.1 零 Token 监控技能（复制到 ~/.gemini/config/skills/）
+├── session-handoff-monitor/           # Outer V2.1 zero-token monitor skill (copy to ~/.gemini/config/skills/)
 │   ├── SKILL.md
-│   ├── config/models.json             # 可扩展 UI 模型名 <-> API ID 映射表
+│   ├── config/models.json             # Extensible UI label <-> API model ID catalog
 │   └── scripts/
 │       ├── _common.py
 │       ├── lineage_db.py
-│       ├── sentinel.py                # 零 Token 后台轮询哨兵
-│       └── handoff_helper.py          # 状态管理、模板渲染、锚点组装与续建 CLI
+│       ├── sentinel.py                # Zero-token background polling sentinel
+│       └── handoff_helper.py          # State, template rendering, anchors, adopt & spawn CLI
 ├── docs/
-│   └── phase0_verification_report.md  # Antigravity 运行时边界实测报告（5 项平台微验证）
+│   ├── phase0_verification_report.md        # Empirical Antigravity runtime boundary report (EN)
+│   └── phase0_verification_report.zh-CN.md  # Empirical Antigravity runtime boundary report (zh-CN)
 ├── tests/
-│   ├── test_phase1_suite.py           # Phase 1 外层与共享核心隔离测试套件
-│   └── test_phase2_suite.py           # Phase 2 插件、Hook、跨代检索与合规测试套件
-└── .github/workflows/ci.yml           # Windows + Ubuntu 双平台自动 CI
+│   ├── test_phase1_suite.py           # Phase 1 isolated outer & shared-core test suite
+│   └── test_phase2_suite.py           # Phase 2 isolated plugin, hook, search & hygiene test suite
+└── .github/workflows/ci.yml           # Ubuntu + Windows GitHub Actions CI
 ```
 
 ---
 
-## 已知平台边界与维护说明
+## Known Platform Boundaries & Maintenance Notes
 
-1. **Hook 冷启动开销**：Windows 下每轮模型调用会同步执行两次 Python Hook（`PreInvocation` + `PostInvocation`，合计约 `160–300 ms`/轮）。
-2. **Orchestrator 续建粒度**：API `CreateConversation` 会保留 `gemini-pro-orchestrator*` 模型 ID，但接口无 `mode` 参数，新建会话默认以非 Plan 执行态启动；如强依赖 UI 的 Plan-Execute 审批流，请在续篇 UI 中手动开启 Plan mode。
-3. **Terminal Sandbox 优雅降级**：若本机开启了确定性拦截本地回环端口的 Terminal Sandbox，`agy_new_context.py` 会标记 `sandbox_blocked=true` 并平滑交由外层监控兜底（绝不申请 `BypassSandbox`）。
-4. **共享核心同步**：`config/models.json`、`scripts/_common.py`、`scripts/lineage_db.py` 在 `agy-context-handoff/` 与 `session-handoff-monitor/` 中保持 100% 字节一致，修改时请同步两端并通过测试套件的 SHA-256 校验。
+1. **Hook Cold-Start Overhead**: On Windows, `PreInvocation` + `PostInvocation` spawn two synchronous Python processes per model turn (~160–300 ms combined).
+2. **Orchestrator Continuation Granularity**: API `CreateConversation` preserves `gemini-pro-orchestrator*` model IDs (no downgrade to `flash`), but exposes no `mode` parameter; newly spawned sessions start outside UI Plan mode. Toggle Plan mode manually in the UI if two-phase approval is required.
+3. **Terminal Sandbox Graceful Degradation**: If Terminal Sandbox deterministically blocks local loopback HTTP, `agy_new_context.py` records `sandbox_blocked=true` and exits cleanly (`rc=0`) so the outer monitor takes over (never requests `BypassSandbox`).
+4. **Shared Core Sync**: `config/models.json`, `scripts/_common.py`, and `scripts/lineage_db.py` must remain 100% byte-identical between `agy-context-handoff/` and `session-handoff-monitor/` (enforced via SHA-256 checks in `test_phase2_suite.py`).
 
 ---
 
-## 运行隔离测试
+## Running Isolated Tests
 
-全部测试均在 `tempfile.TemporaryDirectory()` 与进程内 Mock `ConversationService` 中运行，不触碰真实会话或配置目录：
+All tests run inside `tempfile.TemporaryDirectory()` against an in-process Mock `ConversationService` without touching real conversations or `~/.gemini`:
 
 ```bash
 PYTHONDONTWRITEBYTECODE=1 python -X utf8 -B -W error::ResourceWarning tests/test_phase1_suite.py
 PYTHONDONTWRITEBYTECODE=1 python -X utf8 -B -W error::ResourceWarning tests/test_phase2_suite.py
 ```
 
-如需在本机对某条真实本地会话额外运行只读冒烟检查，可显式设置环境变量 `AGY_SMOKE_TEST_CID=<conversation_id>`。
+To also run optional read-only smoke checks against a local session transcript, set `AGY_SMOKE_TEST_CID=<conversation_id>`.
 
 ---
 

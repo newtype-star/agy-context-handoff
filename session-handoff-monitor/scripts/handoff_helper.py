@@ -21,20 +21,25 @@ if _SCRIPT_DIR not in sys.path:
 
 from _common import (
     DEFAULT_FORCE_INJECT_THRESHOLD,
+    DEFAULT_LANG,
     DEFAULT_MODEL_FALLBACK,
     DEFAULT_THRESHOLD,
     HANDOFF_PROMPT_BEGIN,
     HANDOFF_PROMPT_END,
     RUNTIME_ANCHOR_BEGIN,
     RUNTIME_ANCHOR_END,
+    VOICE_CLAUSE_DAYTIME_EN,
+    VOICE_CLAUSE_SILENT_EN,
     TranscriptCache,
     analyze_model_evidence,
     atomic_write_text,
     call_conv_service,
     extract_opening_prompt,
     extract_structured_anchors,
+    format_continuation_title,
     get_brain_root,
     get_default_outer_thresholds,
+    get_voice_clause,
     inject_handoff_metadata_and_ancestors,
     inspect_swarm_and_subagents,
     map_ui_model_name,
@@ -46,6 +51,8 @@ from _common import (
     read_last_planner_full,
     read_state_safe,
     read_transcript_tail,
+    reconcile_voice_clause,
+    resolve_runtime_lang,
     save_state_atomic,
     validate_handoff_doc,
     write_monitor_role_flag,
@@ -66,16 +73,27 @@ from lineage_db import (
     upsert_session_lineage,
 )
 
-VOICE_CLAUSE_DAYTIME = "白天照常语音提醒"
-VOICE_CLAUSE_SILENT = "夜间全程静音，不调用语音播报"
-_VOICE_CLAUSE_ANY_RE = re.compile(
-    r"白天照常语音提醒|夜间全程静音，不调用语音播报"
-)
+VOICE_CLAUSE_DAYTIME = VOICE_CLAUSE_DAYTIME_EN
+VOICE_CLAUSE_SILENT = VOICE_CLAUSE_SILENT_EN
 _HARD_ANCHOR_BLOCK_CAP = 4000
-ORCHESTRATOR_PLAN_MODE_NOTE = (
+ORCHESTRATOR_PLAN_MODE_NOTE_EN = (
+    "Phase 0 Verification 4 Note: API CreateConversation preserves the Orchestrator model ID (no downgrade to flash), "
+    "but does not automatically enable UI Plan mode; toggle Plan mode manually in the UI if two-phase Plan-Execute approval is required."
+)
+ORCHESTRATOR_PLAN_MODE_NOTE_ZH = (
     "Phase 0 验证 4 提示：API CreateConversation 保留了 Orchestrator 模型 ID（不会降级为 flash），"
     "但不会自动启用 UI Plan mode；若后续任务强依赖 Plan-Execute 双阶段协议，请在 UI 手动开启 Plan mode。"
 )
+ORCHESTRATOR_PLAN_MODE_NOTE = ORCHESTRATOR_PLAN_MODE_NOTE_EN
+
+
+def _get_orchestrator_plan_mode_note(lang: str = DEFAULT_LANG) -> str:
+    return ORCHESTRATOR_PLAN_MODE_NOTE_ZH if lang == "zh-CN" else ORCHESTRATOR_PLAN_MODE_NOTE_EN
+
+
+def _resolve_lang(args: argparse.Namespace, db_path: pathlib.Path | None = None) -> str:
+    cli_lang = getattr(args, "lang", None) or getattr(args, "_top_lang", None)
+    return resolve_runtime_lang(cli_lang, db_path=db_path)
 
 
 def _get_handoff_plugin_skill_path() -> pathlib.Path:
@@ -112,15 +130,13 @@ def _is_orchestrator_model(model: str | None) -> bool:
     return bool(model and "orchestrator" in model.lower())
 
 
-def _get_voice_clause(silent_mode: bool) -> str:
-    return VOICE_CLAUSE_SILENT if silent_mode else VOICE_CLAUSE_DAYTIME
+def _get_voice_clause(silent_mode: bool, lang: str = DEFAULT_LANG) -> str:
+    return get_voice_clause(silent_mode, lang)
 
 
 def _reconcile_voice_clause(text: str, voice_clause: str) -> str:
     """Replace any stale daytime/silent voice clause so only one authoritative clause exists."""
-    if not text:
-        return text
-    return _VOICE_CLAUSE_ANY_RE.sub(voice_clause, text)
+    return reconcile_voice_clause(text, voice_clause)
 
 
 def _resolve_parent_orchestrator(cid: str, db_path: pathlib.Path | None) -> bool | None:
@@ -182,7 +198,7 @@ def _extract_recent_directives(anchors_res: Any) -> list[Any]:
     return []
 
 
-def _format_anchor_entry(item: Any) -> str:
+def _format_anchor_entry(item: Any, lang: str = DEFAULT_LANG) -> str:
     if isinstance(item, str):
         return item.strip()
     if isinstance(item, dict):
@@ -190,7 +206,14 @@ def _format_anchor_entry(item: Any) -> str:
         text = str(item.get("text") or item.get("content") or "").strip()
         overflow = item.get("overflow_path") or item.get("overflow_file")
         prefix = f"[step {step}] " if step is not None else ""
-        suffix = f" (完整原文已转存: {overflow})" if overflow and str(overflow) not in text else ""
+        if overflow and str(overflow) not in text:
+            suffix = (
+                f" (完整原文已转存: {overflow})"
+                if lang == "zh-CN"
+                else f" (full text saved: {overflow})"
+            )
+        else:
+            suffix = ""
         return f"{prefix}{text}{suffix}".strip()
     return str(item).strip()
 
@@ -204,6 +227,7 @@ def _call_extract_structured_anchors(
     total_cap: int = 4000,
     overflow_dir: pathlib.Path | None = None,
     cid: str | None = None,
+    lang: str | None = None,
 ) -> Any:
     kwargs: dict[str, Any] = {
         "root_anchor_override": root_anchor_override,
@@ -221,9 +245,44 @@ def _call_extract_structured_anchors(
                 kwargs["overflow_prefix"] = cid[:8]
             elif "session_id" in params:
                 kwargs["session_id"] = cid
+        if lang is not None and "lang" in params:
+            kwargs["lang"] = lang
     except (TypeError, ValueError):
         pass
     return extract_structured_anchors(entries, **kwargs)
+
+
+def _build_anchor_header_lines(
+    *,
+    root_lineage_id: str,
+    generation: int,
+    doc_path: pathlib.Path,
+    voice_clause: str,
+    search_cli_path: str | None = None,
+    lang: str = DEFAULT_LANG,
+) -> list[str]:
+    if lang == "zh-CN":
+        lines = [
+            RUNTIME_ANCHOR_BEGIN,
+            f"- 血缘链 ID：`{root_lineage_id}`（第 {generation} 代 -> 第 {generation + 1} 代）",
+            f"- 交接文档：`{doc_path}`",
+            f"- 语音与运行约束：{voice_clause}",
+        ]
+        if search_cli_path:
+            search_cmd = f'python -X utf8 "{search_cli_path}" search --doc "{doc_path}" --query "<关键词>"'
+            lines.append(f"- 跨代日志按需回查：`{search_cmd}`")
+        return lines
+
+    lines = [
+        RUNTIME_ANCHOR_BEGIN,
+        f"- Lineage ID: `{root_lineage_id}` (Gen {generation} -> Gen {generation + 1})",
+        f"- Handoff Document: `{doc_path}`",
+        f"- Voice & Runtime Policy: {voice_clause}",
+    ]
+    if search_cli_path:
+        search_cmd = f'python -X utf8 "{search_cli_path}" search --doc "{doc_path}" --query "<keyword>"'
+        lines.append(f"- Cross-Generation Transcript Search: `{search_cmd}`")
+    return lines
 
 
 def _format_runtime_anchor_block(
@@ -236,17 +295,18 @@ def _format_runtime_anchor_block(
     search_cli_path: str | None = None,
     root_anchor_fallback: str | None = None,
     hard_cap: int = _HARD_ANCHOR_BLOCK_CAP,
+    lang: str = DEFAULT_LANG,
 ) -> str:
     """Assemble a single deterministic RUNTIME_ANCHOR block with header metadata, strictly <= hard_cap."""
-    header_lines = [
-        RUNTIME_ANCHOR_BEGIN,
-        f"- 血缘链 ID：`{root_lineage_id}`（第 {generation} 代 -> 第 {generation + 1} 代）",
-        f"- 交接文档：`{doc_path}`",
-        f"- 语音与运行约束：{voice_clause}",
-    ]
-    if search_cli_path:
-        search_cmd = f'python -X utf8 "{search_cli_path}" search --doc "{doc_path}" --query "<关键词>"'
-        header_lines.append(f"- 跨代日志按需回查：`{search_cmd}`")
+    is_zh = lang == "zh-CN"
+    header_lines = _build_anchor_header_lines(
+        root_lineage_id=root_lineage_id,
+        generation=generation,
+        doc_path=doc_path,
+        voice_clause=voice_clause,
+        search_cli_path=search_cli_path,
+        lang=lang,
+    )
     footer_line = RUNTIME_ANCHOR_END
     header_text = "\n".join(header_lines)
     overhead = len(header_text) + 1 + len(footer_line) + 1
@@ -258,12 +318,20 @@ def _format_runtime_anchor_block(
 
     if root_text or recent_items:
         if root_text:
-            body_lines.append("### Gen-0 根锚点（不可遗忘约束）")
+            body_lines.append(
+                "### Gen-0 根锚点（不可遗忘约束）"
+                if is_zh
+                else "### Gen-0 Root Anchor (Non-Negotiable Constraints)"
+            )
             body_lines.append(root_text)
         if recent_items:
-            body_lines.append("### 本代近期实质指令")
+            body_lines.append(
+                "### 本代近期实质指令"
+                if is_zh
+                else "### Recent Substantive Directives"
+            )
             for idx, item in enumerate(recent_items, start=1):
-                formatted = _format_anchor_entry(item)
+                formatted = _format_anchor_entry(item, lang=lang)
                 if formatted:
                     body_lines.append(f"{idx}. {formatted}")
         body_text = "\n".join(body_lines).strip()
@@ -282,7 +350,7 @@ def _format_runtime_anchor_block(
         body_text = raw
 
     if len(body_text) > body_budget:
-        ellipsis = "\n...[已按 4000 字符上限截断]"
+        ellipsis = "\n...[已按 4000 字符上限截断]" if is_zh else "\n...[truncated at 4000-char cap]"
         cut = max(0, body_budget - len(ellipsis))
         body_text = body_text[:cut].rstrip() + ellipsis
 
@@ -538,6 +606,7 @@ def build_slot_record(
 def cmd_init(args: argparse.Namespace) -> int:
     brain_root = get_brain_root()
     db_path = _resolve_db_path(args)
+    lang = _resolve_lang(args, db_path)
     self_cid = args.self_cid or os.environ.get("ANTIGRAVITY_CONVERSATION_ID")
     if not self_cid:
         print("Missing --self-cid and ANTIGRAVITY_CONVERSATION_ID", file=sys.stderr)
@@ -549,7 +618,7 @@ def cmd_init(args: argparse.Namespace) -> int:
     self_proj = self_conv.get("metadata", {}).get("projectId") or os.environ.get("ANTIGRAVITY_PROJECT_ID", "")
     self_tr = TranscriptCache().read_stats(self_cid, brain_root)
     self_model = args.self_model or self_tr["inferred_model"] or self_tr["model"] or DEFAULT_MODEL_FALLBACK
-    voice_clause = _get_voice_clause(bool(args.silent))
+    voice_clause = _get_voice_clause(bool(args.silent), lang=lang)
 
     # Write monitor role flag & register monitor session in lineage.sqlite
     role_flag = write_monitor_role_flag(self_cid, brain_root)
@@ -636,8 +705,9 @@ def cmd_add(args: argparse.Namespace) -> int:
         return 0
 
     # Perform HTTP RPC & lineage DB work OUTSIDE the state lock
+    lang = _resolve_lang(args, db_path)
     self_proj = snap["self"]["project_id"]
-    voice_clause = _get_voice_clause(bool(snap.get("silent_mode")))
+    voice_clause = _get_voice_clause(bool(snap.get("silent_mode")), lang=lang)
     rec, info = build_slot_record(
         args.cid,
         self_proj,
@@ -675,9 +745,10 @@ def cmd_add(args: argparse.Namespace) -> int:
 
 def cmd_mode(args: argparse.Namespace) -> int:
     db_path = _resolve_db_path(args)
+    lang = _resolve_lang(args, db_path)
     sp = pathlib.Path(args.state)
     new_silent = (args.mode == "silent")
-    voice_clause = _get_voice_clause(new_silent)
+    voice_clause = _get_voice_clause(new_silent, lang=lang)
     cids_to_sync: list[str] = []
 
     def _set_mode(state: dict[str, Any]) -> None:
@@ -978,13 +1049,14 @@ def cmd_self_update(args: argparse.Namespace) -> int:
             _lineage_db.mark_monitor_handed_off(old_cid, db_path=db_path)
         except Exception:
             pass
+    lang = _resolve_lang(args, db_path)
     upsert_session_lineage(
         args.cid,
         project_id=self_cfg.get("project_id", ""),
         role="handoff_monitor",
         model_requested=self_cfg.get("model") or DEFAULT_MODEL_FALLBACK,
         orchestrator_enabled=_is_orchestrator_model(self_cfg.get("model")),
-        voice_clause=_get_voice_clause(result_box["silent_mode"]),
+        voice_clause=_get_voice_clause(result_box["silent_mode"], lang=lang),
         generation=int(self_cfg["generation"]),
         root_lineage_id=root_id,
         parent_cid=old_cid if old_cid and old_cid != args.cid else None,
@@ -1008,16 +1080,13 @@ def _render_handoff_templates(
     active_swarm_workers: list[Any],
     threshold: int = DEFAULT_THRESHOLD,
     force_inject_threshold: int = DEFAULT_FORCE_INJECT_THRESHOLD,
+    lang: str = DEFAULT_LANG,
 ) -> tuple[str, str]:
+    is_zh = lang == "zh-CN"
     marker = f"[handoff-req:{request_id}]"
     threshold_k = max(1, int(round(threshold / 1000.0)))
     force_k = max(1, int(round(force_inject_threshold / 1000.0)))
     near_limit_k = max(threshold_k, force_k - 20)
-    near_limit_note = (
-        f"（上下文接近 {force_k}k 强注上限，写交接时直接基于现有上下文，少读大文件避免超窗或缓存断崖。）"
-        if ctx_k >= near_limit_k
-        else ""
-    )
     worker_labels = []
     for w in active_swarm_workers:
         if isinstance(w, dict):
@@ -1025,48 +1094,97 @@ def _render_handoff_templates(
         else:
             worker_labels.append(str(w))
 
+    skill_path = _get_handoff_plugin_skill_path()
+
+    if is_zh:
+        near_limit_note = (
+            f"（上下文接近 {force_k}k 强注上限，写交接时直接基于现有上下文，少读大文件避免超窗或缓存断崖。）"
+            if ctx_k >= near_limit_k
+            else ""
+        )
+        swarm_note_a = (
+            f"\n[Swarm 安全收束提醒] 检测到活跃 Swarm Worker（{', '.join(worker_labels)}）。"
+            "请先等待收尾并 `kill`，无法立即结束的请在交接文档中写明各 Worker 状态与分工。"
+            if worker_labels
+            else ""
+        )
+        # Template B MUST remain strictly single-line to avoid premature paste submission in desktop chat boxes
+        swarm_note_b = (
+            f"（活跃 Swarm Worker：{', '.join(worker_labels)}，请先收尾/kill 或记清状态）"
+            if worker_labels
+            else ""
+        )
+        path_override_clause = (
+            f"交接文档路径以本指令指定的规范路径为准（覆盖 /handoff 默认 %TEMP% 约定）：`{planned_doc}`"
+            "（仅当该目录不可写时回退 `%TEMP%`）。"
+        )
+        marker_hygiene_clause = (
+            f"最终回复中请把给新会话的完整开场提示词严格包裹在各自独占一行的 `{HANDOFF_PROMPT_BEGIN}` 与 `{HANDOFF_PROMPT_END}` 标记之间"
+            "（切勿在正文说明文字中复述这两个标记）；"
+            f"开场提示词写明：读完交接文档后若有未完成步骤请直接从断点继续推进（遵循既有约束无需等待确认；{voice_clause}），若正等待用户决策则汇报就绪待命。"
+        )
+        skill_ref = (
+            f"请读取 `{skill_path}`，按 `/handoff` 技能与全局六项交接规范生成交接文档。"
+            if skill_path.exists()
+            else "请按全局六项交接规范生成交接文档。"
+        )
+        template_a = (
+            f"[受用户委托的会话监控通知] {marker} 你当前上下文已超过 {threshold_k}k tokens（当前约 {ctx_k}k）。"
+            "请先完成手头当前这一步任务收尾再暂停，不要开启新的大步骤（确保正在写入的文件、脚本或进度状态干净完整，不要留在半截；"
+            "如有未完成的 schedule 定时任务请一并取消，如有运行中的后台子任务/Swarm 请先收尾或记清状态避免与新会话冲突）。"
+            f"{near_limit_note}{swarm_note_a}\n\n"
+            f"当前步收尾完成后，{skill_ref}{path_override_clause}{marker_hygiene_clause}输出完开场提示词后请彻底暂停。"
+        )
+        template_b = (
+            f"/handoff {marker} 当前上下文约 {ctx_k}k，请先收尾当前步再暂停、勿开新大步骤并取消未完成 schedule"
+            f"{swarm_note_b}{near_limit_note}。按全局六项交接规范写文档，{path_override_clause}"
+            f"{marker_hygiene_clause}输出完毕后彻底暂停。"
+        ).replace("\r", " ").replace("\n", " ")
+        return template_a, template_b
+
+    near_limit_note = (
+        f" (Context is approaching the {force_k}k force-inject limit; write the handoff directly from current context and avoid reading large files to prevent overflow or a cache cliff.)"
+        if ctx_k >= near_limit_k
+        else ""
+    )
     swarm_note_a = (
-        f"\n[Swarm 安全收束提醒] 检测到活跃 Swarm Worker（{', '.join(worker_labels)}）。"
-        "请先等待收尾并 `kill`，无法立即结束的请在交接文档中写明各 Worker 状态与分工。"
+        f"\n[Swarm Safe Wrap-Up Notice] Active Swarm workers detected ({', '.join(worker_labels)}). "
+        "Wait for them to finish and `kill` them first; if any cannot stop immediately, record each worker's status and assignment in the handoff document."
         if worker_labels
         else ""
     )
     # Template B MUST remain strictly single-line to avoid premature paste submission in desktop chat boxes
     swarm_note_b = (
-        f"（活跃 Swarm Worker：{', '.join(worker_labels)}，请先收尾/kill 或记清状态）"
+        f" (active Swarm workers: {', '.join(worker_labels)} — wrap up/kill first or document status)"
         if worker_labels
         else ""
     )
-
     path_override_clause = (
-        f"交接文档路径以本指令指定的规范路径为准（覆盖 /handoff 默认 %TEMP% 约定）：`{planned_doc}`"
-        "（仅当该目录不可写时回退 `%TEMP%`）。"
+        f"Save the handoff document to this canonical path (overriding /handoff's default %TEMP% path): `{planned_doc}` "
+        "(fall back to `%TEMP%` only if that directory is not writable). "
     )
     marker_hygiene_clause = (
-        f"最终回复中请把给新会话的完整开场提示词严格包裹在各自独占一行的 `{HANDOFF_PROMPT_BEGIN}` 与 `{HANDOFF_PROMPT_END}` 标记之间"
-        "（切勿在正文说明文字中复述这两个标记）；"
-        f"开场提示词写明：读完交接文档后若有未完成步骤请直接从断点继续推进（遵循既有约束无需等待确认；{voice_clause}），若正等待用户决策则汇报就绪待命。"
+        f"In your final reply, wrap the complete opening prompt for the continuation session strictly between standalone lines `{HANDOFF_PROMPT_BEGIN}` and `{HANDOFF_PROMPT_END}` "
+        "(never repeat those two markers inline in explanatory prose). "
+        f"State in the opening prompt: after reading the handoff document, resume directly from the breakpoint if unfinished steps remain "
+        f"(follow established constraints without waiting for confirmation; {voice_clause}), or report ready and stand by if waiting on a user decision. "
     )
-
-    skill_path = _get_handoff_plugin_skill_path()
     skill_ref = (
-        f"请读取 `{skill_path}`，按 `/handoff` 技能与全局六项交接规范生成交接文档。"
+        f"read `{skill_path}` and write a 6-section handoff document following `/handoff` and the 6-section specification. "
         if skill_path.exists()
-        else "请按全局六项交接规范生成交接文档。"
+        else "write a complete 6-section handoff document. "
     )
-
     template_a = (
-        f"[受用户委托的会话监控通知] {marker} 你当前上下文已超过 {threshold_k}k tokens（当前约 {ctx_k}k）。"
-        "请先完成手头当前这一步任务收尾再暂停，不要开启新的大步骤（确保正在写入的文件、脚本或进度状态干净完整，不要留在半截；"
-        "如有未完成的 schedule 定时任务请一并取消，如有运行中的后台子任务/Swarm 请先收尾或记清状态避免与新会话冲突）。"
+        f"[Session Monitor Notice] {marker} Your context has exceeded {threshold_k}k tokens (currently ~{ctx_k}k). "
+        "Finish your current atomic step cleanly and pause—do not start any new major phase (leave files, scripts, and state clean, "
+        "cancel any pending `schedule` timers, and wrap up background subagents/Swarm workers to avoid conflicts with the continuation session)."
         f"{near_limit_note}{swarm_note_a}\n\n"
-        f"当前步收尾完成后，{skill_ref}{path_override_clause}{marker_hygiene_clause}输出完开场提示词后请彻底暂停。"
+        f"Once the current step is wrapped up, {skill_ref}{path_override_clause}{marker_hygiene_clause}Stop completely after outputting the opening prompt."
     )
-
     template_b = (
-        f"/handoff {marker} 当前上下文约 {ctx_k}k，请先收尾当前步再暂停、勿开新大步骤并取消未完成 schedule"
-        f"{swarm_note_b}{near_limit_note}。按全局六项交接规范写文档，{path_override_clause}"
-        f"{marker_hygiene_clause}输出完毕后彻底暂停。"
+        f"/handoff {marker} Context is ~{ctx_k}k: finish current step cleanly, do not start new phases, and cancel active schedule timers"
+        f"{swarm_note_b}{near_limit_note}. Write a 6-section handoff document; {path_override_clause}"
+        f"{marker_hygiene_clause}Stop completely after outputting."
     ).replace("\r", " ").replace("\n", " ")
 
     return template_a, template_b
@@ -1075,6 +1193,7 @@ def _render_handoff_templates(
 def cmd_prepare_handoff(args: argparse.Namespace) -> int:
     brain_root = get_brain_root()
     db_path = _resolve_db_path(args)
+    lang = _resolve_lang(args, db_path)
     sp = pathlib.Path(args.state)
     state = read_state_safe(sp)
     slot = next((s for s in state["slots"] if s["name"] == args.slot), None)
@@ -1117,7 +1236,7 @@ def cmd_prepare_handoff(args: argparse.Namespace) -> int:
 
     request_id = f"hreq_{uuid.uuid4().hex[:8]}"
     delivery_mode = args.delivery_mode or slot.get("delivery_mode") or "send_message"
-    voice_clause = _get_voice_clause(bool(state.get("silent_mode")))
+    voice_clause = _get_voice_clause(bool(state.get("silent_mode")), lang=lang)
 
     def_th, def_force_th = get_default_outer_thresholds(db_path)
     slot_threshold = int(slot.get("threshold") or def_th)
@@ -1130,6 +1249,7 @@ def cmd_prepare_handoff(args: argparse.Namespace) -> int:
         active_swarm_workers=active_swarm_workers,
         threshold=slot_threshold,
         force_inject_threshold=slot_force_threshold,
+        lang=lang,
     )
     prompt_text = template_a if delivery_mode == "send_message" else template_b
 
@@ -1160,6 +1280,7 @@ def cmd_prepare_handoff(args: argparse.Namespace) -> int:
         "root_lineage_id": root_lineage_id,
         "generation": current_gen,
         "delivery_mode": delivery_mode,
+        "lang": lang,
         "request_id": request_id,
         "marker": f"[handoff-req:{request_id}]",
         "planned_handoff_doc": str(planned_doc),
@@ -1184,6 +1305,8 @@ def cmd_prepare_handoff(args: argparse.Namespace) -> int:
 def cmd_build_prompt(args: argparse.Namespace) -> int:
     brain_root = get_brain_root()
     db_path = _resolve_db_path(args)
+    lang = _resolve_lang(args, db_path)
+    is_zh = lang == "zh-CN"
     sp = pathlib.Path(args.state)
     state = read_state_safe(sp)
     slot = next((s for s in state["slots"] if s["name"] == args.slot), None)
@@ -1258,7 +1381,7 @@ def cmd_build_prompt(args: argparse.Namespace) -> int:
         or DEFAULT_MODEL_FALLBACK
     )
     orch_enabled = bool(model_ev.get("orchestrator_enabled")) or _is_orchestrator_model(inferred_model)
-    voice_clause = _get_voice_clause(bool(state.get("silent_mode")))
+    voice_clause = _get_voice_clause(bool(state.get("silent_mode")), lang=lang)
 
     # Inject unified YAML metadata + complete ancestor list idempotently (skip if inner lock owns doc)
     ancestors = get_lineage_ancestors(cid, db_path=db_path, brain_root=brain_root)
@@ -1297,11 +1420,18 @@ def cmd_build_prompt(args: argparse.Namespace) -> int:
     extracted_prompt = extract_opening_prompt(str(full.get("content") or ""), doc_content=raw_doc_content)
     if extracted_prompt and extracted_prompt.strip():
         opening_prompt = _reconcile_voice_clause(extracted_prompt.strip(), voice_clause)
-    else:
+    elif is_zh:
         opening_prompt = (
             f"请先完整读取交接文档 `{doc_path}`，核对当前进展、已定约束与未决项。"
             f"读完交接文档后，若有未完成步骤请直接从断点继续推进（遵循既有方案与约束，无需停下来等待确认；{voice_clause}），"
             "若正等待用户决策则汇报就绪待命。"
+        )
+    else:
+        opening_prompt = (
+            f"Please read the handoff document `{doc_path}` in full first to review current progress, established constraints, and pending items. "
+            f"After reading the handoff document, resume directly from the breakpoint if unfinished steps remain "
+            f"(follow established decisions and constraints without stopping for confirmation; {voice_clause}), "
+            "or report ready and stand by if waiting on a user decision."
         )
 
     # P0-2 + P2-1: read transcript_full.jsonl & isolate overflow_dir under canonical handoffs root
@@ -1310,18 +1440,17 @@ def cmd_build_prompt(args: argparse.Namespace) -> int:
     overflow_dir = get_default_handoffs_dir() / root_lineage_id / "anchors"
 
     # Reserve exact overhead for RUNTIME_ANCHOR header + footer so total block <= 4,000 chars
-    probe_lines = [
-        RUNTIME_ANCHOR_BEGIN,
-        f"- 血缘链 ID：`{root_lineage_id}`（第 {current_gen} 代 -> 第 {current_gen + 1} 代）",
-        f"- 交接文档：`{doc_path}`",
-        f"- 语音与运行约束：{voice_clause}",
-    ]
-    if search_cli_path:
-        probe_lines.append(
-            f'- 跨代日志按需回查：`python -X utf8 "{search_cli_path}" search --doc "{doc_path}" --query "<关键词>"`'
+    header_probe = "\n".join(
+        _build_anchor_header_lines(
+            root_lineage_id=root_lineage_id,
+            generation=current_gen,
+            doc_path=doc_path,
+            voice_clause=voice_clause,
+            search_cli_path=search_cli_path,
+            lang=lang,
         )
-    probe_lines.append(RUNTIME_ANCHOR_END)
-    header_probe = "\n".join(probe_lines)
+        + [RUNTIME_ANCHOR_END]
+    )
     inner_budget = max(400, _HARD_ANCHOR_BLOCK_CAP - len(header_probe) - 80)
 
     anchors_res = _call_extract_structured_anchors(
@@ -1332,6 +1461,7 @@ def cmd_build_prompt(args: argparse.Namespace) -> int:
         total_cap=inner_budget,
         overflow_dir=overflow_dir,
         cid=cid,
+        lang=lang,
     )
     anchor_block = _format_runtime_anchor_block(
         anchors_res,
@@ -1342,6 +1472,7 @@ def cmd_build_prompt(args: argparse.Namespace) -> int:
         search_cli_path=search_cli_path,
         root_anchor_fallback=root_anchor_override,
         hard_cap=_HARD_ANCHOR_BLOCK_CAP,
+        lang=lang,
     )
 
     # Assemble prompt without duplicating or contradicting voice clauses
@@ -1354,6 +1485,7 @@ def cmd_build_prompt(args: argparse.Namespace) -> int:
     print(json.dumps({
         "slot": args.slot,
         "cid": cid,
+        "lang": lang,
         "out_file": str(out_path),
         "handoff_doc": str(doc_path),
         "handoff_doc_validation": doc_validation,
@@ -1487,6 +1619,7 @@ def _ensure_handed_off_lock_file(
 def cmd_spawn(args: argparse.Namespace) -> int:
     brain_root = get_brain_root()
     db_path = _resolve_db_path(args)
+    lang = _resolve_lang(args, db_path)
     sp = pathlib.Path(args.state)
     snap = read_state_safe(sp)
     slot = next((s for s in snap.get("slots", []) if s["name"] == args.slot), None)
@@ -1523,8 +1656,9 @@ def cmd_spawn(args: argparse.Namespace) -> int:
     root_id = (lin.get("root_lineage_id") if lin else None) or slot.get("root_lineage_id") or old_cid
     current_gen = int((lin.get("generation") if lin else None) or slot.get("generation") or 1)
     next_gen = current_gen + 1
-    base_label = re.sub(r"\s*\(续\d+\)$", "", slot.get("label") or args.slot)
-    title = args.title or f"{base_label} (续{next_gen})"
+    title = args.title or format_continuation_title(
+        slot.get("label") or args.slot, next_gen, lang=lang, fallback=args.slot
+    )
 
     parent_orch = _resolve_parent_orchestrator(old_cid, db_path)
     model, model_source, orch_enabled = resolve_latest_model(
@@ -1731,7 +1865,8 @@ def cmd_spawn(args: argparse.Namespace) -> int:
         fresh_silent = bool(read_state_safe(sp).get("silent_mode"))
     except Exception:
         fresh_silent = bool(snap.get("silent_mode"))
-    voice_clause = _get_voice_clause(fresh_silent)
+    voice_clause = _get_voice_clause(fresh_silent, lang=lang)
+    orch_plan_note = _get_orchestrator_plan_mode_note(lang) if orch_enabled else None
 
     commit_res = commit_handoff(
         old_cid,
@@ -1750,6 +1885,7 @@ def cmd_spawn(args: argparse.Namespace) -> int:
         committed_step_index=committed_step_index,
         brain_root=brain_root,
         new_title=title,
+        orchestrator_plan_mode_note=orch_plan_note,
         db_path=db_path,
     )
 
@@ -1792,6 +1928,7 @@ def cmd_spawn(args: argparse.Namespace) -> int:
         "model_source": model_source,
         "orchestrator_enabled": orch_enabled,
         "title": title,
+        "lang": lang,
         "tags": tags,
         "request_id": effective_req_id,
         "handoff_initiator": effective_initiator,
@@ -1799,8 +1936,8 @@ def cmd_spawn(args: argparse.Namespace) -> int:
         "pin_results": pin_results,
         "commit": commit_res,
     }
-    if orch_enabled:
-        out["orchestrator_plan_mode_note"] = ORCHESTRATOR_PLAN_MODE_NOTE
+    if orch_plan_note:
+        out["orchestrator_plan_mode_note"] = orch_plan_note
     if model_mapping_warning:
         out["model_mapping_warning"] = model_mapping_warning
     print(json.dumps(out, ensure_ascii=False))
@@ -1808,10 +1945,23 @@ def cmd_spawn(args: argparse.Namespace) -> int:
 
 
 def main() -> int:
+    lang_parent = argparse.ArgumentParser(add_help=False)
+    lang_parent.add_argument(
+        "--lang",
+        default=None,
+        help="Runtime prompt/output language (en or zh-CN; overrides AGY_CTX_LANG and thresholds.json)",
+    )
+
     ap = argparse.ArgumentParser(description="Helper for Antigravity session monitoring and auto-handoff (V2.1).")
+    ap.add_argument(
+        "--lang",
+        dest="_top_lang",
+        default=None,
+        help="Runtime prompt/output language (en or zh-CN; overrides AGY_CTX_LANG and thresholds.json)",
+    )
     sub = ap.add_subparsers(dest="cmd", required=True)
 
-    p_init = sub.add_parser("init", help="Initialize monitor-state.json for one or more conversation IDs")
+    p_init = sub.add_parser("init", parents=[lang_parent], help="Initialize monitor-state.json for one or more conversation IDs")
     p_init.add_argument("--state", required=True)
     p_init.add_argument("--cid", action="append", help="Target conversation ID (repeatable)")
     p_init.add_argument("--threshold", type=int, default=None)
@@ -1824,7 +1974,7 @@ def main() -> int:
     p_init.add_argument("--db", help="Optional lineage.sqlite path")
     p_init.set_defaults(func=cmd_init)
 
-    p_add = sub.add_parser("add", help="Add a conversation to an existing monitor-state.json")
+    p_add = sub.add_parser("add", parents=[lang_parent], help="Add a conversation to an existing monitor-state.json")
     p_add.add_argument("--state", required=True)
     p_add.add_argument("cid")
     p_add.add_argument("--name")
@@ -1833,31 +1983,31 @@ def main() -> int:
     p_add.add_argument("--db", help="Optional lineage.sqlite path")
     p_add.set_defaults(func=cmd_add)
 
-    p_mode = sub.add_parser("mode", help="Switch silent_mode between daytime and silent (syncs lineage voice_clause)")
+    p_mode = sub.add_parser("mode", parents=[lang_parent], help="Switch silent_mode between daytime and silent (syncs lineage voice_clause)")
     p_mode.add_argument("--state", required=True)
     p_mode.add_argument("mode", choices=["daytime", "silent"])
     p_mode.add_argument("--db", help="Optional lineage.sqlite path")
     p_mode.set_defaults(func=cmd_mode)
 
-    p_pin = sub.add_parser("pin", help="Pin or unpin a conversation via UpdateConversation")
+    p_pin = sub.add_parser("pin", parents=[lang_parent], help="Pin or unpin a conversation via UpdateConversation")
     p_pin.add_argument("cid")
     p_pin.add_argument("--pinned", choices=["true", "false"], required=True)
     p_pin.set_defaults(func=cmd_pin)
 
-    p_ex = sub.add_parser("extract", help="Extract the full last PLANNER_RESPONSE, model evidence, opening prompt, and doc validation")
+    p_ex = sub.add_parser("extract", parents=[lang_parent], help="Extract the full last PLANNER_RESPONSE, model evidence, opening prompt, and doc validation")
     p_ex.add_argument("cid")
     p_ex.add_argument("--state", help="Optional monitor-state.json path for state_model & handoff_initial_requested_at context")
     p_ex.add_argument("--min-mtime", type=float, help="Optional override for handoff doc freshness min mtime")
     p_ex.add_argument("--db", help="Optional lineage.sqlite path")
     p_ex.set_defaults(func=cmd_extract)
 
-    p_tl = sub.add_parser("tail", help="Inspect last N transcript entries, model evidence, and current lock status")
+    p_tl = sub.add_parser("tail", parents=[lang_parent], help="Inspect last N transcript entries, model evidence, and current lock status")
     p_tl.add_argument("cid")
     p_tl.add_argument("--n", type=int, default=5)
     p_tl.add_argument("--db", help="Optional lineage.sqlite path")
     p_tl.set_defaults(func=cmd_tail)
 
-    p_mk = sub.add_parser("mark", help="Update slot status or tracking fields")
+    p_mk = sub.add_parser("mark", parents=[lang_parent], help="Update slot status or tracking fields")
     p_mk.add_argument("--state", required=True)
     p_mk.add_argument("slot", nargs="?", help="Slot name (omit when passing --all)")
     p_mk.add_argument("--all", action="store_true", help="Apply update to all slots")
@@ -1876,7 +2026,7 @@ def main() -> int:
     p_mk.add_argument("--reset-nudges", action="store_true")
     p_mk.set_defaults(func=cmd_mark)
 
-    p_su = sub.add_parser("self-update", help="Record successor monitor conversation_id, role flag, and lineage")
+    p_su = sub.add_parser("self-update", parents=[lang_parent], help="Record successor monitor conversation_id, role flag, and lineage")
     p_su.add_argument("--state", required=True)
     p_su.add_argument("--cid", required=True)
     p_su.add_argument("--generation", type=int)
@@ -1885,14 +2035,14 @@ def main() -> int:
     p_su.add_argument("--db", help="Optional lineage.sqlite path")
     p_su.set_defaults(func=cmd_self_update)
 
-    p_ph = sub.add_parser("prepare-handoff", help="Inspect locks/Swarm, generate request_id, plan canonical doc path, and render Template A/B")
+    p_ph = sub.add_parser("prepare-handoff", parents=[lang_parent], help="Inspect locks/Swarm, generate request_id, plan canonical doc path, and render Template A/B")
     p_ph.add_argument("--state", required=True)
     p_ph.add_argument("slot")
     p_ph.add_argument("--delivery-mode", choices=["send_message", "windows_mcp"])
     p_ph.add_argument("--db", help="Optional lineage.sqlite path")
     p_ph.set_defaults(func=cmd_prepare_handoff)
 
-    p_bp = sub.add_parser("build-prompt", help="Validate doc, inject YAML metadata/ancestors, assemble runtime anchors & voice clause into prompt file")
+    p_bp = sub.add_parser("build-prompt", parents=[lang_parent], help="Validate doc, inject YAML metadata/ancestors, assemble runtime anchors & voice clause into prompt file")
     p_bp.add_argument("--state", required=True)
     p_bp.add_argument("slot")
     p_bp.add_argument("--out", required=True, help="Output path for assembled opening prompt file")
@@ -1900,13 +2050,13 @@ def main() -> int:
     p_bp.add_argument("--db", help="Optional lineage.sqlite path")
     p_bp.set_defaults(func=cmd_build_prompt)
 
-    p_ad = sub.add_parser("adopt", help="Transitively follow lineage to the latest leaf generation and update monitor-state.json")
+    p_ad = sub.add_parser("adopt", parents=[lang_parent], help="Transitively follow lineage to the latest leaf generation and update monitor-state.json")
     p_ad.add_argument("--state", required=True)
     p_ad.add_argument("slot")
     p_ad.add_argument("--db", help="Optional lineage.sqlite path")
     p_ad.set_defaults(func=cmd_adopt)
 
-    p_sp = sub.add_parser("spawn", help="Create continuation session with 3-phase CAS idempotency, tags, lineage commit, and pin switch")
+    p_sp = sub.add_parser("spawn", parents=[lang_parent], help="Create continuation session with 3-phase CAS idempotency, tags, lineage commit, and pin switch")
     p_sp.add_argument("--state", required=True)
     p_sp.add_argument("slot")
     p_sp.add_argument("prompt_file")

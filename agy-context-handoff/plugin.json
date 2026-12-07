@@ -1,12 +1,12 @@
 {
   "name": "agy-context-handoff",
   "displayName": "AGY Context Handoff (C-Lite)",
-  "description": "轻量双事件上下文预算提醒、事务型免抢鼠键自动换窗与跨代会话日志按需检索插件（C-Lite），与外层 450k 监控共享 SQLite 血缘锁无缝协同（支持自定义大窗口阈值）。",
+  "description": "Lightweight 2-event context budget notices, zero-focus-steal transactional session rollover, and on-demand multi-generation transcript search for Antigravity, sharing SQLite CAS locks with the outer monitor (configurable thresholds & en/zh-CN i18n).",
   "version": "2.1.0",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [
-    "评估当前会话上下文水位，若已达高水位阶段断点则按六项规范写交接文档并换窗（低于 220k 如确需手动交接请加 --force-manual）",
-    "使用跨代日志检索工具（search_lineage.py）回查历史祖先会话中的关键决策与报错记录",
-    "按全局六项交接规范整理当前进展并归档到规范交接目录"
+    "Assess current session context usage; if at a high-watermark breakpoint, write a 6-section handoff doc and roll over via agy_new_context.py (use --force-manual below 220k if explicitly requested)",
+    "Search ancestor session transcripts via search_lineage.py to recover exact historical decisions, errors, or command outputs",
+    "Summarize current session progress into the canonical 6-section handoff archive directory"
   ]
 }
