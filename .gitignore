@@ -1,6 +1,7 @@
 # Local personal backups and runtime state (never commit)
 /backups/
 .agents/
+/docs/lessons_learned.md
 
 # Python bytecode & caches
 __pycache__/

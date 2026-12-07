@@ -9,10 +9,12 @@
    - 现网外层：`~/.gemini/config/skills/session-handoff-monitor/`
    - 工作区插件：`agy-context-handoff/`
    - 现网插件：`~/.gemini/config/plugins/agy-context-handoff/`
-2. **无字节码测试命令**：每次改动后须使用 `-B` 运行隔离套件，避免在同步源目录生成 `__pycache__/*.pyc`：
+2. **无字节码测试命令**：每次改动后须设置 `PYTHONDONTWRITEBYTECODE=1` 并以 `-B` 运行全量隔离套件（仅靠外层 `-B` 无法阻止测试子进程生成 `__pycache__/*.pyc`）：
    ```powershell
+   $env:PYTHONDONTWRITEBYTECODE = "1"
    python -X utf8 -B -W error::ResourceWarning tests\test_phase1_suite.py
    python -X utf8 -B -W error::ResourceWarning tests\test_phase2_suite.py
+   python -X utf8 -B -W error::ResourceWarning tests\test_phase3_suite.py
    ```
 3. **现网安全红线**：
    - 备份目录只能放工作区 `backups/` 下，**严禁**放入 `~/.gemini/config/skills/` 或 `~/.gemini/config/plugins/`（Antigravity 会递归发现并静默冲突同名 Skill/插件）。
@@ -21,7 +23,10 @@
 
 ## 二、Antigravity 运行时实测硬边界
 
-1. **`PreToolUse` 降级语义为 fail-closed**：输出 `{}`（缺 `decision`）或非零退出码均会直接阻断工具执行；仅 **0 字节空 stdout + exit 0**（或显式 `{"decision":"allow"}`）才会透传放行。本项目 Phase 2 坚持零 `PreToolUse`、零 `SessionStart`，仅挂 `PreInvocation` 与 `PostInvocation`。
+1. **`PreToolUse` fail-closed 与 `Stop` fail-open / 续跑怪癖**：
+   - `PreToolUse` 输出 `{}`（缺 `decision`）或非零退出码均会直接阻断工具执行；仅 **0 字节空 stdout + exit 0**（或显式 `{"decision":"allow"}`）才会透传放行。
+   - 本项目 V2.2（Phase 3）注册 3 类事件：`PreInvocation`、`PostInvocation`、`Stop`，依旧严守**零 `PreToolUse`、零 `PostToolUse`、零 `SessionStart`**。
+   - `Stop` 输出 `{}` 或 0 字节 stdout + exit 0 均为 fail-open；但实测 `executionNum` 从 `0` 起算，且在 `agy.exe 1.5.25` 中返回 `{"decision":"continue"}` 续跑后 `executionNum` 递增（`0 -> 1`）而 `continuationActive` 仍保持 `false`，**严禁单靠 `continuationActive` 防死循环**，必须叠加持久化计数（`ctx_state.json` `strict=True` 写失败即熔断）、`executionNum` 与单代硬上限。
 2. **Hook 环境变量隔离与数据库路径统一**：
    - Hook 子进程仅继承 `ANTIGRAVITY_CONVERSATION_ID`（工作区插件另含 `PLUGIN_ROOT`），**不继承** `ANTIGRAVITY_LS_ADDRESS`、`ANTIGRAVITY_CSRF_TOKEN`、`ANTIGRAVITY_PROJECT_ID`，且工作区插件无 `PLUGIN_DATA`。
    - 调用 `ConversationService` 必须走完整继承四变量的 `run_command` 子进程（如 `agy_new_context.py`）。
@@ -31,6 +36,7 @@
    - `PostInvocation` 严格在工具执行完成且 `PLANNER_RESPONSE` 与 `GENERIC` 步均落盘 `transcript.jsonl` 后触发（`invocationNum` 从 `0` 起算）。
    - `ephemeralMessage` 已退化为永久留存隐藏消息；停机 UI 提示必须使用 `injectSteps[].systemMessage.metadata.user_markdown`（`systemMessage: ""`），**严禁使用 `errorMessage`**（会触发外层 `has_terminal_error` 误判）。
    - 插件 `hooks.json` 必须直接放在插件根目录，不可放进 `hooks/hooks.json`。
+   - Phase 0–3 完整实测暗坑与红队闭环细则见本地 `docs/lessons_learned.md`（若本机存在；该文件已加入 `.gitignore`，仅作本地备忘不入库）。
 4. **`ConversationService` 性能与标签陷阱**：
    - `CreateConversation(tags=[...])` 写入不可变 `metadata.tags`，而 `UpdateConversation` 写入 `annotations.tags`（与 `ListConversations(tags=...)` 过滤字段不匹配）。
    - 本机 1,400+ 会话下带过滤条件的 `ListConversations` 耗时 21s 至 >25s 超时，**严禁进入任何热路径**；幂等查重与传递追平全部走 `lineage.sqlite`（`handoff_locks` 三阶段 CAS 租约锁 + `lineage.parent_cid`）。
