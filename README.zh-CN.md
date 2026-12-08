@@ -6,9 +6,9 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE)
 [![Python 3.10+ Stdlib Only](https://img.shields.io/badge/Python-3.10%2B%20Stdlib%20Only-green.svg)](#快速安装)
 
-> Dual-layer context lifecycle management, cross-generation Task Ledgers, bounded anti-stall supervision, breakpoint idempotency, transactional zero-focus-steal session rollover, and on-demand multi-generation transcript search for **Google Antigravity** — pure Python 3 standard library, zero external dependencies.
+> Dual-layer context lifecycle management, cross-generation Task Ledgers, bounded anti-stall supervision, breakpoint idempotency, transactional zero-focus-steal session rollover, and on-demand multi-generation handoff & transcript search for **Google Antigravity** — pure Python 3 standard library, zero external dependencies.
 
-面向 **Google Antigravity** 的双层上下文交接与跨代会话续接方案：通过**内层三事件 fail-open 插件（`agy-context-handoff` C-Lite V2.2）+ 外层零 Token 后台哨兵（`session-handoff-monitor` V2.2）+ SQLite WAL 血缘、任务台账与三阶段 CAS 租约锁 + 跨代原始日志按需检索**，在不破坏前缀缓存（Prompt Cache）、不遗漏未回复提问、不中途停顿、不重复写入副作用且不抢占鼠键的前提下，让长程开发任务稳定跨越多代上下文窗口。
+面向 **Google Antigravity** 的双层上下文交接与跨代会话续接方案：通过**内层三事件 fail-open 插件（`agy-context-handoff` C-Lite V2.2）+ 外层零 Token 后台哨兵（`session-handoff-monitor` V2.2）+ SQLite WAL 血缘、任务台账与三阶段 CAS 租约锁 + 跨代交接文档、原始日志与子会话按需检索（`search_lineage.py` V2.3）**，在不破坏前缀缓存（Prompt Cache）、不遗漏未回复提问、不中途停顿、不重复写入副作用且不抢占鼠键的前提下，让长程开发任务稳定跨越多代上下文窗口。
 
 ---
 
@@ -34,8 +34,11 @@
 - **免抢鼠键事务型换窗与三阶段 CAS 租约锁**：
   - `agy_new_context.py` 经 `run_command` 调本地 `ConversationService` HTTP API 完成续建、模型保真、置顶切换与六项交接文档归档（`handoff_schema: "2.1"` + 祖先链），锁屏可用；提交后 `PostInvocation` 停旧循环并经 `metadata.user_markdown` 渲染跳转卡 `[标题](conversation://<new_cid>)`（绝不用 `errorMessage`）；
   - 共享 `lineage.sqlite`（`preparing (60s + PID)` -> `created` -> `committed`）协同内外层完成 `SLOT_ADOPT` 传递追平、锁避让、429 退避与周硬配额区分以及旧代回访/防误分叉保护。
-- **跨代原始日志按需回查（`search_lineage.py`）**：
-  - 零常驻进程，直接流式检索整条血缘链所有祖先的合并日志 `transcript_full.jsonl`（天然支持 `<3` 字中文与正则，不依赖按 100 KiB 切分的 `chunks/*.jsonl`），支持按步号精确回读并按字符预算截断。
+- **跨代交接文档与原始日志按需回查（`search_lineage.py` V2.3）**：
+  - 零常驻进程：支持联合检索祖先 `gen*.md` 交接文档章节与合并日志 `transcript_full.jsonl`（`--scope all|docs|transcripts`，物理路径经 `path.resolve()` 自动去重，绝不读取按 100 KiB 切分且非行对齐的 `chunks/*.jsonl`），默认按 **`recent-first`（最新代与最新步优先）** 排序，支持 `--oldest-first`、`--gen <spec>` 代数过滤（如 `3`、`18-23`、`1,3`）与 `--offset <N>` 分页；
+  - 空格分隔的多词查询默认按**单步 / 单章节 `AND` 逻辑**匹配，同时支持 `--exact` 连续字面子串匹配（与 `--regex` 互斥）以及 `<3` 字短中文检索；
+  - `search` 与 `read` 默认自动剪枝 **UI `Revert` 废弃分支与悬空高步号尾部**（保留并行工具批次中的乱序 `SYSTEM_MESSAGE` 与 `tool_name` 对齐关系），传入 `--include-reverted` 可查看被回退覆盖的历史内容；
+  - 支持通过 `--include-children` 与 `--worker <filter>` 按需联查祖先 **Swarm Worker**（`.system_generated/swarm/members.json`，含已收尾清理的 `killed: true` Worker）及 **`invoke_subagent` 子会话**日志，返回的 `cid` 可直接传给 `search_lineage.py read --cid <child_cid>` 精确回读。
 - **默认英文 + 简体中文可选（`en` / `zh-CN`）**：
   - 公开版本开箱默认英文（`"en"`）；支持通过 `thresholds.json`、环境变量 `AGY_CTX_LANG` 或 CLI `--lang` 零改代码切换简体中文（`"zh-CN"`）。
 - **纯 Python 3 标准库**：零 `pip install` 依赖、零外部二进制依赖。
@@ -58,7 +61,7 @@ flowchart TB
     subgraph Shared["共享状态总线（纯标准库 SQLite WAL）"]
         DB["lineage.sqlite: 谱系表 + 3 阶段 CAS 租约锁 + task_ledgers"]
         DOC["handoffs/root/: genN.md + task_ledger.json + <=4000 字符运行锚点"]
-        SRCH["search_lineage.py: 按需流式回查全量祖先 transcript_full.jsonl"]
+        SRCH["search_lineage.py V2.3: 按需检索祖先 genN.md、transcript_full.jsonl 与子会话日志"]
         DOC --> SRCH
     end
 
@@ -188,18 +191,39 @@ python -X utf8 ~/.gemini/config/skills/session-handoff-monitor/scripts/handoff_h
   --state "<monitor-state.json>" --slot "<slot_name>" --format markdown
 ```
 
-### 跨代原始日志检索与精确回读
+### 跨代交接文档、原始日志检索与精确回读（`search_lineage.py` V2.3）
 
 ```bash
-# 沿交接文档 YAML 祖先链跨代搜索关键词（支持正则与 <3 字中文）
+# 默认按 recent-first 联合搜索祖先 gen*.md 与 transcript_full.jsonl（空格多词执行单步/单节 AND 匹配）
 python -X utf8 ~/.gemini/config/plugins/agy-context-handoff/scripts/search_lineage.py search \
   --doc "~/.gemini/antigravity/handoffs/<root_lineage_id>/gen1.md" \
-  --query "关键报错" --max-hits 20
+  --query "关键报错 lineage_db" --max-hits 20
 
-# 按步号闭区间精确回读原始输入、工具调用与输出（默认剥离 thinking）
+# 按代数范围过滤、分页，或仅在交接文档中做连续字面子串匹配
+python -X utf8 ~/.gemini/config/plugins/agy-context-handoff/scripts/search_lineage.py search \
+  --doc "~/.gemini/antigravity/handoffs/<root_lineage_id>/gen1.md" \
+  --query "三阶段 CAS 租约锁" --exact --scope docs --gen 1-3 --max-hits 10 --offset 0
+
+# 按需联查祖先 Swarm Worker（含已收尾的 killed Worker）与 invoke_subagent 子会话日志
+python -X utf8 ~/.gemini/config/plugins/agy-context-handoff/scripts/search_lineage.py search \
+  --cid "<target_cid>" --query "断言失败" --include-children --worker "verifier"
+
+# 按步号闭区间回读主会话或子会话原始记录（默认自动剪枝 UI Revert 废弃分支并剥离 thinking）
 python -X utf8 ~/.gemini/config/plugins/agy-context-handoff/scripts/search_lineage.py read \
-  --cid "<target_cid>" --start 12 --end 18 --max-chars 12000
+  --cid "<child_cid>" --start 12 --end 18 --max-chars 12000
 ```
+
+| 子命令 | 参数 | 默认值 | 说明 |
+| :--- | :--- | :---: | :--- |
+| `search` | `--oldest-first` | `recent-first` | 改为按最旧代与最早步优先排序 |
+| `search` | `--gen <spec>` | *(全部祖先)* | 按代数过滤扫描目标（支持单代 `3`、区间 `18-23` 或列表 `1,3,5-7`） |
+| `search` | `--offset <N>` | `0` | 分页跳过前 `N` 条排序后命中项（配合 `--max-hits` 使用） |
+| `search` | `--scope <mode>` | `all` | 检索范围：`all`（交接文档 + 日志）、`docs`（仅 `gen*.md`）或 `transcripts`（仅日志） |
+| `search` | `--handoffs-dir <dir>` | `ANTIGRAVITY_HANDOFFS_DIR` | 指定交接文档归档根目录 |
+| `search` | `--exact` | `false` | 要求连续字面子串完全匹配（与 `--regex` 互斥；默认对空格分隔多词做单步/单章节 `AND` 匹配） |
+| `search` | `--include-children` | `false` | 一并扫描祖先 Swarm Worker 与 `invoke_subagent` 子会话日志 |
+| `search` | `--worker <filter>` | *(无)* | 自动开启子会话检索，且仅返回匹配该 Worker 名称或 `<child_cid>` 的命中项 |
+| `search` / `read` | `--include-reverted` | `false` | 保留 UI `Revert` 覆盖的废弃分支与悬空高步号尾部，不做自动剪枝 |
 
 ### 手动触发事务型换窗
 
@@ -227,7 +251,7 @@ python -X utf8 ~/.gemini/config/plugins/agy-context-handoff/scripts/agy_new_cont
 │   │   ├── lineage_db.py              # SQLite WAL 血缘表、task_ledgers 与 3 阶段 CAS 租约锁
 │   │   ├── agy_new_context.py         # 事务型内层换窗器 CLI
 │   │   ├── task_ledger.py             # 跨代任务台账与只读 Step-0 核验 CLI
-│   │   └── search_lineage.py          # 跨代原始日志流式检索与按步精读 CLI
+│   │   └── search_lineage.py          # V2.3 跨代交接文档/日志/子会话检索与 Revert 剪枝精读 CLI
 │   └── skills/context-handoff/SKILL.md
 ├── session-handoff-monitor/           # 外层 V2.2 零 Token 监控技能（复制到 ~/.gemini/config/skills/）
 │   ├── SKILL.md

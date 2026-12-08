@@ -3744,5 +3744,1071 @@ class TestPhase3BilingualAndE2E(Phase3IsolatedTestCase):
                 self.assertEqual(self.parse_json(p_stop_g3), {})
 
 
+# =============================================================================
+# 7. Phase 3 / V2.3: search_lineage.py Long-Horizon Retrieval Enhancements
+# =============================================================================
+
+
+class TestSearchLineageV23Enhancements(Phase3IsolatedTestCase):
+    """Isolated tests covering all 4 V2.3 search_lineage.py enhancements and CLI edge cases."""
+
+    def _assert_rc2_json_error(
+        self,
+        args: list[str],
+        expected_error: str | None = None,
+    ) -> dict[str, Any]:
+        proc = self.run_plugin_cli("search_lineage.py", args)
+        self.assertEqual(
+            proc.returncode,
+            2,
+            f"Expected rc=2 for {args}, got rc={proc.returncode}, stdout={proc.stdout!r}, stderr={proc.stderr!r}",
+        )
+        raw_err = (proc.stderr or "").strip()
+        self.assertTrue(raw_err, f"Expected JSON error on stderr for {args}, got empty stderr")
+        err_obj = json.loads(raw_err)
+        self.assertIn("error", err_obj)
+        if expected_error is not None:
+            self.assertEqual(err_obj["error"], expected_error)
+        return err_obj
+
+    def _seed_v23_3gen_lineage(self) -> tuple[str, str, str, pathlib.Path, pathlib.Path]:
+        g1, g2, g3 = "cid-v23-ord-g1", "cid-v23-ord-g2", "cid-v23-ord-g3"
+        doc_g1 = self.handoffs_dir / g1 / "gen1.md"
+        doc_g2 = self.handoffs_dir / g1 / "gen2.md"
+
+        self.write_handoff_doc(
+            doc_g1,
+            content=(
+                "# Handoff Document Gen 1\n\n"
+                "## 1. Issues Encountered and Resolutions\n"
+                "- Gen1 doc note without marker.\n\n"
+                "## 2. Approaches Considered and Decisions\n"
+                "- Selected ORDER_PAGE_MARKER and DOC_ONLY_DEDUP_TOKEN_G1 and SHARED_SCOPE_MARKER.\n"
+            ),
+        )
+        self.write_handoff_doc(
+            doc_g2,
+            content=(
+                "# Handoff Document Gen 2\n\n"
+                "## 4. Current Progress\n"
+                "- Completed stage two.\n\n"
+                "## 6. Hard-to-Reconstruct Details\n"
+                "- Preserved ORDER_PAGE_MARKER and DOC_ONLY_DEDUP_TOKEN_G2 and SHARED_SCOPE_MARKER.\n"
+            ),
+        )
+
+        # Store non-canonical dot-segment doc path in SQLite for g1 to test path.resolve() dedup
+        non_canonical_doc_g1 = self.handoffs_dir / g1 / "." / "gen1.md"
+        lineage_db.upsert_session_lineage(
+            g1,
+            project_id="proj-phase3",
+            model_requested="gemini-4-carbon-high",
+            orchestrator_enabled=False,
+            generation=1,
+            db_path=self.db_path,
+        )
+        lineage_db.acquire_preparing_lease(g1, "inner", "hreq_v23_12", db_path=self.db_path)
+        lineage_db.mark_lock_created(g1, "hreq_v23_12", g2, db_path=self.db_path)
+        lineage_db.commit_handoff(
+            g1,
+            g2,
+            "hreq_v23_12",
+            generation=2,
+            project_id="proj-phase3",
+            model_requested="gemini-4-carbon-high",
+            orchestrator_enabled=False,
+            handoff_doc_path=str(non_canonical_doc_g1),
+            db_path=self.db_path,
+        )
+
+        lineage_db.acquire_preparing_lease(g2, "inner", "hreq_v23_23", db_path=self.db_path)
+        lineage_db.mark_lock_created(g2, "hreq_v23_23", g3, db_path=self.db_path)
+        lineage_db.commit_handoff(
+            g2,
+            g3,
+            "hreq_v23_23",
+            generation=3,
+            project_id="proj-phase3",
+            model_requested="gemini-4-carbon-high",
+            orchestrator_enabled=False,
+            handoff_doc_path=str(doc_g2),
+            db_path=self.db_path,
+        )
+
+        # Inject YAML frontmatter into doc_g2 pointing to canonical doc_g1 and non-canonical doc_g2
+        anc = lineage_db.get_lineage_ancestors(g3, db_path=self.db_path, brain_root=self.brain_root)
+        anc_for_yaml = [dict(a) for a in anc[:2]]
+        anc_for_yaml[0]["doc"] = str(doc_g1)
+        anc_for_yaml[1]["doc"] = str(self.handoffs_dir / g1 / "." / "gen2.md")
+        _common.inject_handoff_metadata_and_ancestors(
+            doc_g2,
+            {
+                "root_lineage_id": g1,
+                "from_cid": g2,
+                "generation": 2,
+                "frontmatter_only_note": "FRONTMATTER_ONLY_POISON_TOKEN",
+            },
+            anc_for_yaml,
+        )
+
+        self.write_transcript(
+            g1,
+            [],
+            full_entries=[
+                {"step_index": 0, "type": "USER_INPUT", "created_at": _iso_utc(-900), "content": "G1 step0 ORDER_PAGE_MARKER"},
+                {
+                    "step_index": 1,
+                    "type": "PLANNER_RESPONSE",
+                    "created_at": _iso_utc(-890),
+                    "content": "G1 step1 running check",
+                    "tool_calls": [{"name": "run_command", "args": {"CommandLine": "echo g1"}}],
+                },
+                {
+                    "step_index": 2,
+                    "type": "GENERIC",
+                    "created_at": _iso_utc(-880),
+                    "content": "G1 step2 ORDER_PAGE_MARKER and SHARED_SCOPE_MARKER",
+                },
+            ],
+        )
+        self.write_transcript(
+            g2,
+            [],
+            full_entries=[
+                {"step_index": 0, "type": "USER_INPUT", "created_at": _iso_utc(-500), "content": "G2 step0 ORDER_PAGE_MARKER"},
+                {
+                    "step_index": 1,
+                    "type": "PLANNER_RESPONSE",
+                    "created_at": _iso_utc(-490),
+                    "content": "G2 step1 ORDER_PAGE_MARKER and SHARED_SCOPE_MARKER",
+                },
+            ],
+        )
+        self.write_transcript(
+            g3,
+            [],
+            full_entries=[
+                {"step_index": 0, "type": "USER_INPUT", "created_at": _iso_utc(-100), "content": "G3 step0 ORDER_PAGE_MARKER"},
+                {"step_index": 1, "type": "PLANNER_RESPONSE", "created_at": _iso_utc(-90), "content": "G3 step1 ORDER_PAGE_MARKER"},
+            ],
+        )
+        return g1, g2, g3, doc_g1, doc_g2
+
+    def test_v23_01_ordering_gen_filter_and_offset_pagination(self) -> None:
+        g1, g2, g3, _, _ = self._seed_v23_3gen_lineage()
+
+        # 1. Default recent-first vs --oldest-first
+        p_recent = self.run_plugin_cli(
+            "search_lineage.py",
+            ["search", "--cid", g3, "--query", "ORDER_PAGE_MARKER"],
+        )
+        self.assertEqual(p_recent.returncode, 0, p_recent.stderr)
+        res_recent = self.parse_json(p_recent)
+        for key in (
+            "query",
+            "order",
+            "offset",
+            "scope",
+            "ancestors_scanned",
+            "docs_scanned",
+            "children_scanned",
+            "total_hits",
+            "truncated",
+            "hits",
+        ):
+            self.assertIn(key, res_recent)
+
+        self.assertEqual(res_recent["order"], "recent-first")
+        self.assertEqual(res_recent["offset"], 0)
+        self.assertEqual([a["generation"] for a in res_recent["ancestors_scanned"]], [1, 2, 3])
+        self.assertEqual([a["cid"] for a in res_recent["ancestors_scanned"]], [g1, g2, g3])
+        self.assertEqual(res_recent["total_hits"], 8)
+        self.assertFalse(res_recent["truncated"])
+
+        recent_hits = res_recent["hits"]
+        self.assertEqual([h["generation"] for h in recent_hits], [3, 3, 2, 2, 2, 1, 1, 1])
+        # Within Gen 3 (no gen3.md): reverse transcript step order [1, 0]
+        self.assertEqual([h["step_index"] for h in recent_hits[0:2]], [1, 0])
+        # Within Gen 2: HANDOFF_DOC first, then reverse transcript step order [1, 0]
+        self.assertEqual([h["type"] for h in recent_hits[2:5]], ["HANDOFF_DOC", "PLANNER_RESPONSE", "USER_INPUT"])
+        self.assertEqual([h["step_index"] for h in recent_hits[2:5]], [None, 1, 0])
+        # Within Gen 1: HANDOFF_DOC first, then reverse transcript step order [2, 0]
+        self.assertEqual([h["type"] for h in recent_hits[5:8]], ["HANDOFF_DOC", "GENERIC", "USER_INPUT"])
+        self.assertEqual([h["step_index"] for h in recent_hits[5:8]], [None, 2, 0])
+
+        p_oldest = self.run_plugin_cli(
+            "search_lineage.py",
+            ["search", "--cid", g3, "--query", "ORDER_PAGE_MARKER", "--oldest-first"],
+        )
+        self.assertEqual(p_oldest.returncode, 0, p_oldest.stderr)
+        res_oldest = self.parse_json(p_oldest)
+        self.assertEqual(res_oldest["order"], "oldest-first")
+        self.assertEqual([a["generation"] for a in res_oldest["ancestors_scanned"]], [1, 2, 3])
+        oldest_hits = res_oldest["hits"]
+        self.assertEqual([h["generation"] for h in oldest_hits], [1, 1, 1, 2, 2, 2, 3, 3])
+        # Within Gen 1: forward transcript steps [0, 2], then HANDOFF_DOC
+        self.assertEqual([h["step_index"] for h in oldest_hits[0:3]], [0, 2, None])
+        self.assertEqual(oldest_hits[2]["type"], "HANDOFF_DOC")
+        # Within Gen 2: forward transcript steps [0, 1], then HANDOFF_DOC
+        self.assertEqual([h["step_index"] for h in oldest_hits[3:6]], [0, 1, None])
+        self.assertEqual(oldest_hits[5]["type"], "HANDOFF_DOC")
+        # Within Gen 3: forward transcript steps [0, 1]
+        self.assertEqual([h["step_index"] for h in oldest_hits[6:8]], [0, 1])
+
+        # 2. --gen filter (2, 2-3, 1,3) keeping ancestors_scanned ascending + invalid specs -> rc=2 JSON
+        for gen_spec, expected_gens, expected_count in (
+            ("2", [2, 2, 2], 3),
+            ("2-3", [3, 3, 2, 2, 2], 5),
+            ("1,3", [3, 3, 1, 1, 1], 5),
+        ):
+            with self.subTest(gen_spec=gen_spec):
+                p_gen = self.run_plugin_cli(
+                    "search_lineage.py",
+                    ["search", "--cid", g3, "--query", "ORDER_PAGE_MARKER", "--gen", gen_spec],
+                )
+                self.assertEqual(p_gen.returncode, 0, p_gen.stderr)
+                res_gen = self.parse_json(p_gen)
+                anc_gens = [a["generation"] for a in res_gen["ancestors_scanned"]]
+                self.assertEqual(anc_gens, sorted(anc_gens), "ancestors_scanned must remain ascending by generation")
+                self.assertEqual(res_gen["total_hits"], expected_count)
+                self.assertEqual([h["generation"] for h in res_gen["hits"]], expected_gens)
+
+        for bad_gen in ("0", "3-1", "bad"):
+            with self.subTest(bad_gen=bad_gen):
+                self._assert_rc2_json_error(
+                    ["search", "--cid", g3, "--query", "ORDER_PAGE_MARKER", "--gen", bad_gen],
+                    expected_error="invalid_gen_filter",
+                )
+
+        # 3. --offset pagination (--max-hits 2 --offset 0, --offset 2, --offset 50, --offset -1)
+        p_page0 = self.run_plugin_cli(
+            "search_lineage.py",
+            ["search", "--cid", g3, "--query", "ORDER_PAGE_MARKER", "--max-hits", "2", "--offset", "0"],
+        )
+        self.assertEqual(p_page0.returncode, 0, p_page0.stderr)
+        res_page0 = self.parse_json(p_page0)
+        self.assertEqual(res_page0["offset"], 0)
+        self.assertEqual(res_page0["total_hits"], 8)
+        self.assertTrue(res_page0["truncated"])
+        self.assertEqual(res_page0["hits"], recent_hits[0:2])
+        self.assertEqual([a["generation"] for a in res_page0["ancestors_scanned"]], [1, 2, 3])
+
+        p_page2 = self.run_plugin_cli(
+            "search_lineage.py",
+            ["search", "--cid", g3, "--query", "ORDER_PAGE_MARKER", "--max-hits", "2", "--offset", "2"],
+        )
+        self.assertEqual(p_page2.returncode, 0, p_page2.stderr)
+        res_page2 = self.parse_json(p_page2)
+        self.assertEqual(res_page2["offset"], 2)
+        self.assertEqual(res_page2["total_hits"], 8)
+        self.assertTrue(res_page2["truncated"])
+        self.assertEqual(res_page2["hits"], recent_hits[2:4])
+
+        p_page_end = self.run_plugin_cli(
+            "search_lineage.py",
+            ["search", "--cid", g3, "--query", "ORDER_PAGE_MARKER", "--max-hits", "2", "--offset", "6"],
+        )
+        res_page_end = self.parse_json(p_page_end)
+        self.assertFalse(res_page_end["truncated"])
+        self.assertEqual(res_page_end["hits"], recent_hits[6:8])
+
+        p_page50 = self.run_plugin_cli(
+            "search_lineage.py",
+            ["search", "--cid", g3, "--query", "ORDER_PAGE_MARKER", "--max-hits", "2", "--offset", "50"],
+        )
+        self.assertEqual(p_page50.returncode, 0, p_page50.stderr)
+        res_page50 = self.parse_json(p_page50)
+        self.assertEqual(res_page50["offset"], 50)
+        self.assertEqual(res_page50["total_hits"], 8)
+        self.assertFalse(res_page50["truncated"])
+        self.assertEqual(res_page50["hits"], [])
+        self.assertEqual([a["generation"] for a in res_page50["ancestors_scanned"]], [1, 2, 3])
+
+        self._assert_rc2_json_error(
+            ["search", "--cid", g3, "--query", "ORDER_PAGE_MARKER", "--offset", "-1"],
+            expected_error="invalid_offset",
+        )
+        self._assert_rc2_json_error(
+            ["search", "--cid", g3, "--query", "ORDER_PAGE_MARKER", "--offset", "bad"],
+            expected_error="invalid_offset",
+        )
+
+    def test_v23_02_scope_handoff_doc_dedup_and_types_isolation(self) -> None:
+        g1, g2, g3, doc_g1, doc_g2 = self._seed_v23_3gen_lineage()
+        non_canonical_doc_g2 = self.handoffs_dir / g1 / "." / "gen2.md"
+
+        # 1. All 3 sources (YAML frontmatter, lineage.sqlite, --handoffs-dir) point to physical gen1.md / gen2.md
+        p_dedup1 = self.run_plugin_cli(
+            "search_lineage.py",
+            [
+                "search",
+                "--doc",
+                str(non_canonical_doc_g2),
+                "--cid",
+                g3,
+                "--handoffs-dir",
+                str(self.handoffs_dir),
+                "--query",
+                "DOC_ONLY_DEDUP_TOKEN_G1",
+            ],
+        )
+        self.assertEqual(p_dedup1.returncode, 0, p_dedup1.stderr)
+        res_dedup1 = self.parse_json(p_dedup1)
+        self.assertEqual(res_dedup1["total_hits"], 1, f"Expected deduplicated single doc hit, got: {res_dedup1['hits']}")
+        resolved_docs = [pathlib.Path(d["doc_path"]).resolve() for d in res_dedup1["docs_scanned"]]
+        self.assertEqual(len(resolved_docs), len(set(resolved_docs)), f"Duplicate docs_scanned: {res_dedup1['docs_scanned']}")
+        self.assertEqual(set(resolved_docs), {doc_g1.resolve(), doc_g2.resolve()})
+
+        hit1 = res_dedup1["hits"][0]
+        self.assertEqual(hit1["type"], "HANDOFF_DOC")
+        self.assertEqual(hit1["generation"], 1)
+        self.assertEqual(hit1["cid"], g1)
+        self.assertIsNone(hit1["step_index"])
+        self.assertIsNone(hit1["tool_name"])
+        self.assertEqual(pathlib.Path(hit1["doc_path"]).resolve(), doc_g1.resolve())
+        self.assertIn("Approaches Considered", str(hit1["section"]))
+        self.assertIn("DOC_ONLY_DEDUP_TOKEN_G1", hit1["snippet"])
+
+        p_dedup2 = self.run_plugin_cli(
+            "search_lineage.py",
+            [
+                "search",
+                "--doc",
+                str(non_canonical_doc_g2),
+                "--cid",
+                g3,
+                "--handoffs-dir",
+                str(self.handoffs_dir),
+                "--query",
+                "DOC_ONLY_DEDUP_TOKEN_G2",
+            ],
+        )
+        res_dedup2 = self.parse_json(p_dedup2)
+        self.assertEqual(res_dedup2["total_hits"], 1)
+        self.assertEqual(res_dedup2["hits"][0]["generation"], 2)
+        self.assertEqual(res_dedup2["hits"][0]["cid"], g2)
+        self.assertEqual(pathlib.Path(res_dedup2["hits"][0]["doc_path"]).resolve(), doc_g2.resolve())
+        self.assertIn("Hard-to-Reconstruct", str(res_dedup2["hits"][0]["section"]))
+
+        # YAML frontmatter must be stripped before scanning markdown sections
+        p_fm = self.run_plugin_cli(
+            "search_lineage.py",
+            ["search", "--doc", str(doc_g2), "--cid", g3, "--query", "FRONTMATTER_ONLY_POISON_TOKEN"],
+        )
+        self.assertEqual(self.parse_json(p_fm)["total_hits"], 0)
+
+        # 2. --scope all (default) vs explicit --types GENERIC vs --scope docs vs --scope transcripts
+        p_all = self.run_plugin_cli(
+            "search_lineage.py",
+            ["search", "--doc", str(doc_g2), "--cid", g3, "--query", "SHARED_SCOPE_MARKER"],
+        )
+        res_all = self.parse_json(p_all)
+        self.assertEqual(res_all["scope"], "all")
+        self.assertEqual(res_all["total_hits"], 4)
+        self.assertEqual(
+            sorted(h["type"] for h in res_all["hits"]),
+            ["GENERIC", "HANDOFF_DOC", "HANDOFF_DOC", "PLANNER_RESPONSE"],
+        )
+
+        # Explicit --types GENERIC under default --scope all MUST NOT leak HANDOFF_DOC hits
+        p_generic_only = self.run_plugin_cli(
+            "search_lineage.py",
+            ["search", "--doc", str(doc_g2), "--cid", g3, "--query", "SHARED_SCOPE_MARKER", "--types", "GENERIC"],
+        )
+        self.assertEqual(p_generic_only.returncode, 0, p_generic_only.stderr)
+        res_generic_only = self.parse_json(p_generic_only)
+        self.assertEqual(res_generic_only["total_hits"], 1)
+        self.assertEqual([h["type"] for h in res_generic_only["hits"]], ["GENERIC"])
+
+        p_docs = self.run_plugin_cli(
+            "search_lineage.py",
+            ["search", "--doc", str(doc_g2), "--cid", g3, "--query", "SHARED_SCOPE_MARKER", "--scope", "docs"],
+        )
+        self.assertEqual(p_docs.returncode, 0, p_docs.stderr)
+        res_docs = self.parse_json(p_docs)
+        self.assertEqual(res_docs["scope"], "docs")
+        self.assertEqual(res_docs["total_hits"], 2)
+        self.assertTrue(all(h["type"] == "HANDOFF_DOC" for h in res_docs["hits"]))
+
+        p_trans = self.run_plugin_cli(
+            "search_lineage.py",
+            ["search", "--doc", str(doc_g2), "--cid", g3, "--query", "SHARED_SCOPE_MARKER", "--scope", "transcripts"],
+        )
+        self.assertEqual(p_trans.returncode, 0, p_trans.stderr)
+        res_trans = self.parse_json(p_trans)
+        self.assertEqual(res_trans["scope"], "transcripts")
+        self.assertEqual(res_trans["total_hits"], 2)
+        self.assertEqual(sorted(h["type"] for h in res_trans["hits"]), ["GENERIC", "PLANNER_RESPONSE"])
+        self.assertEqual(res_trans["docs_scanned"], [])
+
+        # 3. Invalid --scope foo -> rc=2 JSON stderr
+        self._assert_rc2_json_error(
+            ["search", "--cid", g3, "--query", "SHARED_SCOPE_MARKER", "--scope", "foo"],
+            expected_error="invalid_scope",
+        )
+
+        # 4. Explicit --doc pointing inside .system_generated/logs/chunks/*.jsonl is NEVER opened or parsed
+        chunk_doc_cid = "cid-v23-chunkdoc"
+        chunk_doc_file = (
+            self.brain_root / chunk_doc_cid / ".system_generated" / "logs" / "chunks" / "chunk_000.jsonl"
+        )
+        chunk_doc_file.parent.mkdir(parents=True, exist_ok=True)
+        chunk_doc_file.write_text(
+            (
+                "---\n"
+                f"from_cid: {chunk_doc_cid}\n"
+                "generation: 1\n"
+                "---\n"
+                "# Poisoned Chunk Doc\n"
+                "CHUNK_DOC_ARG_POISON_TOKEN\n"
+            ),
+            encoding="utf-8",
+        )
+        for bad_chunk_doc in (
+            chunk_doc_file,
+            chunk_doc_file.parent / ".." / "chunks" / "chunk_000.jsonl",
+        ):
+            with self.subTest(bad_chunk_doc=str(bad_chunk_doc)):
+                p_chunk_doc = self.run_plugin_cli(
+                    "search_lineage.py",
+                    ["search", "--doc", str(bad_chunk_doc), "--query", "CHUNK_DOC_ARG_POISON_TOKEN"],
+                )
+                self.assertEqual(p_chunk_doc.returncode, 0, p_chunk_doc.stderr)
+                res_chunk_doc = self.parse_json(p_chunk_doc)
+                self.assertEqual(res_chunk_doc["ancestors_scanned"], [])
+                self.assertEqual(res_chunk_doc["docs_scanned"], [])
+                self.assertEqual(res_chunk_doc["total_hits"], 0)
+
+    def test_v23_03_ui_revert_branch_pruning_and_midbatch_system_message(self) -> None:
+        # 1. True UI Revert (USER_INPUT rewinding step_index 5 -> 2) prunes abandoned branch & dangling tail
+        cid_rev = "cid-v23-revert"
+        revert_entries = [
+            {"step_index": 0, "type": "USER_INPUT", "created_at": _iso_utc(-600), "content": "Initial task request"},
+            {"step_index": 1, "type": "PLANNER_RESPONSE", "created_at": _iso_utc(-590), "content": "Step 1 baseline response"},
+            {"step_index": 2, "type": "USER_INPUT", "created_at": _iso_utc(-580), "content": "Old branch REVERTED_STEP2_POISON"},
+            {
+                "step_index": 3,
+                "type": "PLANNER_RESPONSE",
+                "created_at": _iso_utc(-570),
+                "content": "Old branch step 3 tool call",
+                "tool_calls": [{"name": "run_command", "args": {"CommandLine": "echo old"}}],
+            },
+            {"step_index": 4, "type": "GENERIC", "created_at": _iso_utc(-560), "content": "Old branch step 4 tool result"},
+            {"step_index": 5, "type": "PLANNER_RESPONSE", "created_at": _iso_utc(-550), "content": "Abandoned DANGLING_TAIL_STEP5_POISON"},
+            # True UI Revert back to step_index=2 followed by clean branch steps 2..3
+            {"step_index": 2, "type": "USER_INPUT", "created_at": _iso_utc(-400), "content": "Reverted user prompt v2"},
+            {"step_index": 3, "type": "PLANNER_RESPONSE", "created_at": _iso_utc(-390), "content": "Active branch CLEAN_BRANCH_V2_TOKEN"},
+        ]
+        self.write_transcript(cid_rev, [], full_entries=revert_entries)
+
+        for poison in ("REVERTED_STEP2_POISON", "DANGLING_TAIL_STEP5_POISON"):
+            with self.subTest(default_pruned_poison=poison):
+                p_miss = self.run_plugin_cli("search_lineage.py", ["search", "--cid", cid_rev, "--query", poison])
+                self.assertEqual(p_miss.returncode, 0, p_miss.stderr)
+                self.assertEqual(self.parse_json(p_miss)["total_hits"], 0)
+
+        p_clean = self.run_plugin_cli(
+            "search_lineage.py",
+            ["search", "--cid", cid_rev, "--query", "CLEAN_BRANCH_V2_TOKEN"],
+        )
+        self.assertEqual(p_clean.returncode, 0, p_clean.stderr)
+        res_clean = self.parse_json(p_clean)
+        self.assertEqual(res_clean["total_hits"], 1)
+        self.assertEqual(res_clean["hits"][0]["step_index"], 3)
+
+        p_read_clean = self.run_plugin_cli(
+            "search_lineage.py",
+            ["read", "--cid", cid_rev, "--start", "0", "--end", "6"],
+        )
+        self.assertEqual(p_read_clean.returncode, 0, p_read_clean.stderr)
+        clean_steps = self.parse_json(p_read_clean)["steps"]
+        self.assertEqual([s["step_index"] for s in clean_steps], [0, 1, 2, 3])
+        clean_dump = json.dumps(clean_steps, ensure_ascii=False)
+        self.assertNotIn("REVERTED_STEP2_POISON", clean_dump)
+        self.assertNotIn("DANGLING_TAIL_STEP5_POISON", clean_dump)
+        self.assertIn("CLEAN_BRANCH_V2_TOKEN", clean_steps[3]["content"])
+
+        # 2. --include-reverted recovers reverted step 2 and dangling step 5 in BOTH search and read
+        for token, expected_step in (
+            ("REVERTED_STEP2_POISON", 2),
+            ("DANGLING_TAIL_STEP5_POISON", 5),
+            ("CLEAN_BRANCH_V2_TOKEN", 3),
+        ):
+            with self.subTest(include_reverted_search=token):
+                p_inc = self.run_plugin_cli(
+                    "search_lineage.py",
+                    ["search", "--cid", cid_rev, "--query", token, "--include-reverted"],
+                )
+                self.assertEqual(p_inc.returncode, 0, p_inc.stderr)
+                res_inc = self.parse_json(p_inc)
+                self.assertEqual(res_inc["total_hits"], 1)
+                self.assertEqual(res_inc["hits"][0]["step_index"], expected_step)
+
+        p_read_inc = self.run_plugin_cli(
+            "search_lineage.py",
+            ["read", "--cid", cid_rev, "--start", "0", "--end", "6", "--include-reverted"],
+        )
+        self.assertEqual(p_read_inc.returncode, 0, p_read_inc.stderr)
+        inc_steps = self.parse_json(p_read_inc)["steps"]
+        inc_dump = json.dumps(inc_steps, ensure_ascii=False)
+        self.assertIn("REVERTED_STEP2_POISON", inc_dump)
+        self.assertIn("DANGLING_TAIL_STEP5_POISON", inc_dump)
+        self.assertIn("CLEAN_BRANCH_V2_TOKEN", inc_dump)
+
+        # 3. Mid-batch out-of-order SYSTEM_MESSAGE (0 -> 1 -> 5 -> 2 -> 3) is NOT pruned and preserves tool_name
+        cid_mid = "cid-v23-midbatch"
+        midbatch_entries = [
+            {
+                "step_index": 0,
+                "type": "PLANNER_RESPONSE",
+                "created_at": _iso_utc(-300),
+                "content": "Parallel tool batch",
+                "tool_calls": [
+                    {"name": "write_file", "args": {"Path": "a.txt", "Content": "hello"}},
+                    {"name": "read_file", "args": {"Path": "b.txt"}},
+                ],
+            },
+            {"step_index": 1, "type": "GENERIC", "created_at": _iso_utc(-290), "content": "MIDBATCH_WRITE_DONE"},
+            {"step_index": 5, "type": "SYSTEM_MESSAGE", "created_at": _iso_utc(-285), "content": "[Message] async notice"},
+            {"step_index": 2, "type": "GENERIC", "created_at": _iso_utc(-280), "content": "MIDBATCH_SECOND_GENERIC_OK"},
+            {"step_index": 3, "type": "PLANNER_RESPONSE", "created_at": _iso_utc(-270), "content": "MIDBATCH_STEP3_PLANNER_OK"},
+        ]
+        self.write_transcript(cid_mid, [], full_entries=midbatch_entries)
+
+        p_mid2 = self.run_plugin_cli(
+            "search_lineage.py",
+            ["search", "--cid", cid_mid, "--query", "MIDBATCH_SECOND_GENERIC_OK"],
+        )
+        self.assertEqual(p_mid2.returncode, 0, p_mid2.stderr)
+        hits_mid2 = self.parse_json(p_mid2)["hits"]
+        self.assertEqual(len(hits_mid2), 1)
+        self.assertEqual(hits_mid2[0]["step_index"], 2)
+        self.assertEqual(hits_mid2[0]["tool_name"], "read_file")
+
+        p_mid3 = self.run_plugin_cli(
+            "search_lineage.py",
+            ["search", "--cid", cid_mid, "--query", "MIDBATCH_STEP3_PLANNER_OK"],
+        )
+        self.assertEqual(self.parse_json(p_mid3)["total_hits"], 1)
+
+        p_mid_read = self.run_plugin_cli(
+            "search_lineage.py",
+            ["read", "--cid", cid_mid, "--start", "0", "--end", "4"],
+        )
+        self.assertEqual(p_mid_read.returncode, 0, p_mid_read.stderr)
+        mid_steps = self.parse_json(p_mid_read)["steps"]
+        self.assertEqual([s["step_index"] for s in mid_steps], [0, 1, 2, 3])
+        self.assertEqual([s["tool_name"] for s in mid_steps], [None, "write_file", "read_file", None])
+
+        # 4. Chained double revert (step 5 -> step 2, then step 4 -> step 0) preserves pre-0 step without
+        #    step_index, resets pending_tools, and excludes invoke_subagent children from reverted branches
+        cid_chain_rev = "cid-v23-chained-revert"
+        reverted_subagent_cid = "cid-v23-reverted-subagent"
+        self.write_transcript(
+            reverted_subagent_cid,
+            [],
+            full_entries=[
+                {
+                    "step_index": 0,
+                    "type": "PLANNER_RESPONSE",
+                    "created_at": _iso_utc(-540),
+                    "content": "Abandoned child REVERTED_SUBAGENT_SECRET_55",
+                },
+            ],
+        )
+        chained_entries: list[dict[str, Any]] = [
+            {"type": "PLANNER_RESPONSE", "created_at": _iso_utc(-600), "content": "Header PRE_ZERO_NO_STEP_INDEX_SURVIVOR"},
+            {"step_index": 0, "type": "USER_INPUT", "created_at": _iso_utc(-590), "content": "v1 REVERT_V1_STEP0_POISON"},
+            {
+                "step_index": 1,
+                "type": "PLANNER_RESPONSE",
+                "created_at": _iso_utc(-580),
+                "content": "v1 spawning subagent",
+                "tool_calls": [{"name": "invoke_subagent", "args": {"Role": "abandoned-helper"}}],
+            },
+            {
+                "step_index": 2,
+                "type": "GENERIC",
+                "created_at": _iso_utc(-570),
+                "content": json.dumps({"conversationId": reverted_subagent_cid, "status": "done"}),
+            },
+            {"step_index": 3, "type": "USER_INPUT", "created_at": _iso_utc(-560), "content": "v1 step 3"},
+            {"step_index": 4, "type": "GENERIC", "created_at": _iso_utc(-555), "content": "v1 step 4"},
+            {
+                "step_index": 5,
+                "type": "PLANNER_RESPONSE",
+                "created_at": _iso_utc(-550),
+                "content": "v1 REVERT_V1_STEP5_POISON",
+                "tool_calls": [{"name": "stale_v1_tool", "args": {}}],
+            },
+            # Revert #1: step 5 -> step 2
+            {"step_index": 2, "type": "USER_INPUT", "created_at": _iso_utc(-500), "content": "v2 REVERT_V2_STEP2_POISON"},
+            {"step_index": 3, "type": "PLANNER_RESPONSE", "created_at": _iso_utc(-490), "content": "v2 step 3"},
+            {
+                "step_index": 4,
+                "type": "PLANNER_RESPONSE",
+                "created_at": _iso_utc(-480),
+                "content": "v2 REVERT_V2_STEP4_POISON",
+                "tool_calls": [{"name": "stale_v2_dangling_tool", "args": {}}],
+            },
+            # Revert #2: step 4 -> step 0 (all the way back to step_index=0!)
+            {"step_index": 0, "type": "USER_INPUT", "created_at": _iso_utc(-400), "content": "v3 FINAL_V3_STEP0_OK"},
+            {"step_index": 1, "type": "GENERIC", "created_at": _iso_utc(-390), "content": "v3 STEP1_NO_STALE_TOOL"},
+            {"step_index": 2, "type": "PLANNER_RESPONSE", "created_at": _iso_utc(-380), "content": "v3 FINAL_V3_STEP2_OK"},
+        ]
+        self.write_transcript(cid_chain_rev, [], full_entries=chained_entries)
+
+        p_pre0 = self.run_plugin_cli(
+            "search_lineage.py",
+            ["search", "--cid", cid_chain_rev, "--query", "PRE_ZERO_NO_STEP_INDEX_SURVIVOR"],
+        )
+        self.assertEqual(p_pre0.returncode, 0, p_pre0.stderr)
+        res_pre0 = self.parse_json(p_pre0)
+        self.assertEqual(res_pre0["total_hits"], 1)
+        self.assertIsNone(res_pre0["hits"][0]["step_index"])
+
+        for rev_poison in (
+            "REVERT_V1_STEP0_POISON",
+            "REVERT_V1_STEP5_POISON",
+            "REVERT_V2_STEP2_POISON",
+            "REVERT_V2_STEP4_POISON",
+        ):
+            with self.subTest(chained_revert_poison=rev_poison):
+                p_rp = self.run_plugin_cli("search_lineage.py", ["search", "--cid", cid_chain_rev, "--query", rev_poison])
+                self.assertEqual(self.parse_json(p_rp)["total_hits"], 0)
+
+        p_no_stale = self.run_plugin_cli(
+            "search_lineage.py",
+            ["search", "--cid", cid_chain_rev, "--query", "STEP1_NO_STALE_TOOL"],
+        )
+        res_no_stale = self.parse_json(p_no_stale)
+        self.assertEqual(res_no_stale["total_hits"], 1)
+        self.assertIsNone(res_no_stale["hits"][0]["tool_name"])
+
+        p_chain_read = self.run_plugin_cli(
+            "search_lineage.py",
+            ["read", "--cid", cid_chain_rev, "--start", "0", "--end", "5"],
+        )
+        chain_steps = self.parse_json(p_chain_read)["steps"]
+        self.assertEqual([s["step_index"] for s in chain_steps], [0, 1, 2])
+        self.assertIsNone(chain_steps[1]["tool_name"])
+
+        p_rev_child = self.run_plugin_cli(
+            "search_lineage.py",
+            ["search", "--cid", cid_chain_rev, "--query", "REVERTED_SUBAGENT_SECRET_55", "--include-children"],
+        )
+        self.assertEqual(p_rev_child.returncode, 0, p_rev_child.stderr)
+        res_rev_child = self.parse_json(p_rev_child)
+        self.assertEqual(res_rev_child["children_scanned"], [])
+        self.assertEqual(res_rev_child["total_hits"], 0)
+
+    def test_v23_04_include_children_swarm_killed_subagent_and_worker_filter(self) -> None:
+        g1, g2 = "cid-v23-parent-g1", "cid-v23-parent-g2"
+        child_verifier = "cid-v23-child-verifier"
+        child_core = "cid-v23-child-core"
+        child_subagent = "cid-v23-child-subagent"
+        child_chunks_only = "cid-v23-child-chunksonly"
+        unrelated_read_cid = "cid-v23-unrelated-readfile"
+        doc_g1 = self.handoffs_dir / g1 / "gen1.md"
+        self.write_handoff_doc(
+            doc_g1,
+            content=(
+                "# Handoff Parent Gen 1\n\n"
+                "## 4. Current Progress\n"
+                "- Parent handoff doc containing CROSS_NODE_SHARED_TOKEN.\n"
+            ),
+        )
+
+        lineage_db.upsert_session_lineage(
+            g1,
+            project_id="proj-phase3",
+            model_requested="gemini-4-carbon-high",
+            orchestrator_enabled=False,
+            generation=1,
+            db_path=self.db_path,
+        )
+        lineage_db.acquire_preparing_lease(g1, "inner", "hreq_v23_child", db_path=self.db_path)
+        lineage_db.mark_lock_created(g1, "hreq_v23_child", g2, db_path=self.db_path)
+        lineage_db.commit_handoff(
+            g1,
+            g2,
+            "hreq_v23_child",
+            generation=2,
+            project_id="proj-phase3",
+            model_requested="gemini-4-carbon-high",
+            orchestrator_enabled=False,
+            handoff_doc_path=str(doc_g1),
+            db_path=self.db_path,
+        )
+
+        # Seed swarm members.json on g1: coordinator (skip!), killed verifier (MUST scan!), active core-author
+        self.write_members_json(
+            g1,
+            {
+                "coordinator": {"role": "coordinator", "conversation_id": g1, "killed": False},
+                "verifier": {"role": "worker", "name": "verifier", "conversation_id": child_verifier, "killed": True},
+                "core-author": {"role": "worker", "name": "core-author", "conversation_id": child_core, "killed": False},
+            },
+        )
+
+        # Seed g1 main transcript with invoke_subagent tool calls + a subsequent read_file GENERIC step
+        # containing {"conversation_id": unrelated_read_cid} that MUST NOT be hijacked as a subagent child!
+        self.write_transcript(
+            g1,
+            [],
+            full_entries=[
+                {"step_index": 0, "type": "USER_INPUT", "created_at": _iso_utc(-500), "content": "Main g1 CROSS_NODE_SHARED_TOKEN"},
+                {
+                    "step_index": 1,
+                    "type": "PLANNER_RESPONSE",
+                    "created_at": _iso_utc(-480),
+                    "content": "Delegating subagent audit",
+                    "tool_calls": [
+                        {"name": "invoke_subagent", "args": {"Role": "sec-auditor", "Task": "audit auth"}},
+                        {"name": "invoke_subagent", "args": {"Role": "ghost-chunks", "Task": "chunks only"}},
+                    ],
+                },
+                {
+                    "step_index": 2,
+                    "type": "GENERIC",
+                    "created_at": _iso_utc(-470),
+                    "content": json.dumps({"conversationId": child_subagent, "status": "done"}),
+                },
+                {
+                    "step_index": 3,
+                    "type": "GENERIC",
+                    "created_at": _iso_utc(-465),
+                    "content": json.dumps({"conversationId": child_chunks_only, "status": "done"}),
+                },
+                {
+                    "step_index": 4,
+                    "type": "PLANNER_RESPONSE",
+                    "created_at": _iso_utc(-460),
+                    "content": "Reading unrelated state JSON",
+                    "tool_calls": [{"name": "read_file", "args": {"Path": "monitor-state.json"}}],
+                },
+                {
+                    "step_index": 5,
+                    "type": "GENERIC",
+                    "created_at": _iso_utc(-455),
+                    "content": json.dumps({"conversation_id": unrelated_read_cid, "status": "watching"}),
+                },
+            ],
+        )
+        self.write_transcript(
+            g2,
+            [],
+            full_entries=[
+                {"step_index": 0, "type": "PLANNER_RESPONSE", "created_at": _iso_utc(-100), "content": "Main g2 CROSS_NODE_SHARED_TOKEN"},
+            ],
+        )
+
+        # Seed child transcripts + poisoned chunks/chunk_000.jsonl inside child_verifier and child_chunks_only
+        self.write_transcript(
+            child_verifier,
+            [],
+            full_entries=[
+                {
+                    "step_index": 0,
+                    "type": "PLANNER_RESPONSE",
+                    "created_at": _iso_utc(-450),
+                    "content": "Killed verifier report VERIFIER_KILLED_FINDING_42 and CROSS_NODE_SHARED_TOKEN",
+                },
+            ],
+        )
+        verifier_chunks = self.brain_root / child_verifier / ".system_generated" / "logs" / "chunks"
+        verifier_chunks.mkdir(parents=True, exist_ok=True)
+        (verifier_chunks / "chunk_000.jsonl").write_text(
+            '{"step_index": 9, "type": "GENERIC", "content": "CHILD_CHUNK_POISON_TOKEN CROSS_NODE_SHARED_TOKEN"}\n{BROKEN_JSON\n',
+            encoding="utf-8",
+        )
+
+        self.write_transcript(
+            child_core,
+            [],
+            full_entries=[
+                {
+                    "step_index": 0,
+                    "type": "PLANNER_RESPONSE",
+                    "created_at": _iso_utc(-440),
+                    "content": "Core author implementation CORE_AUTHOR_PATCH_99 and CROSS_NODE_SHARED_TOKEN",
+                },
+            ],
+        )
+        self.write_transcript(
+            child_subagent,
+            [
+                {
+                    "step_index": 0,
+                    "type": "PLANNER_RESPONSE",
+                    "created_at": _iso_utc(-430),
+                    "content": "Subagent finding SUBAGENT_AUDIT_77 and CROSS_NODE_SHARED_TOKEN",
+                },
+            ],
+        )
+        ghost_chunks = self.brain_root / child_chunks_only / ".system_generated" / "logs" / "chunks"
+        ghost_chunks.mkdir(parents=True, exist_ok=True)
+        (ghost_chunks / "chunk_000.jsonl").write_text(
+            '{"step_index": 0, "type": "PLANNER_RESPONSE", "content": "GHOST_CHUNKS_ONLY_POISON CROSS_NODE_SHARED_TOKEN"}\n',
+            encoding="utf-8",
+        )
+        self.write_transcript(
+            unrelated_read_cid,
+            [],
+            full_entries=[
+                {
+                    "step_index": 0,
+                    "type": "PLANNER_RESPONSE",
+                    "created_at": _iso_utc(-425),
+                    "content": "Unrelated session UNRELATED_READFILE_HIJACK_POISON and CROSS_NODE_SHARED_TOKEN",
+                },
+            ],
+        )
+
+        # 1. Default search does NOT scan children (hits g1 transcript, g2 transcript, and gen1.md HANDOFF_DOC)
+        p_def = self.run_plugin_cli("search_lineage.py", ["search", "--cid", g2, "--query", "CROSS_NODE_SHARED_TOKEN"])
+        self.assertEqual(p_def.returncode, 0, p_def.stderr)
+        res_def = self.parse_json(p_def)
+        self.assertEqual(res_def["children_scanned"], [])
+        self.assertEqual(res_def["total_hits"], 3)
+        self.assertTrue(any(h["type"] == "HANDOFF_DOC" for h in res_def["hits"]))
+        self.assertTrue(all("is_child" not in h for h in res_def["hits"]))
+
+        p_def_miss = self.run_plugin_cli(
+            "search_lineage.py",
+            ["search", "--cid", g2, "--query", "VERIFIER_KILLED_FINDING_42"],
+        )
+        self.assertEqual(self.parse_json(p_def_miss)["total_hits"], 0)
+
+        # 2. --include-children scans killed verifier, core-author, and subagent; skips coordinator, chunks/, and read_file CIDs
+        p_child_ver = self.run_plugin_cli(
+            "search_lineage.py",
+            ["search", "--cid", g2, "--query", "VERIFIER_KILLED_FINDING_42", "--include-children"],
+        )
+        self.assertEqual(p_child_ver.returncode, 0, p_child_ver.stderr)
+        res_child_ver = self.parse_json(p_child_ver)
+        scanned_cids = {c["cid"] for c in res_child_ver["children_scanned"]}
+        self.assertEqual(scanned_cids, {child_verifier, child_core, child_subagent})
+        self.assertNotIn(g1, scanned_cids)
+        self.assertNotIn(child_chunks_only, scanned_cids)
+        self.assertNotIn(unrelated_read_cid, scanned_cids)
+
+        self.assertEqual(res_child_ver["total_hits"], 1)
+        ver_hit = res_child_ver["hits"][0]
+        self.assertIs(ver_hit.get("is_child"), True)
+        self.assertEqual(ver_hit["parent_cid"], g1)
+        self.assertEqual(ver_hit["worker_name"], "verifier")
+        self.assertEqual(ver_hit["cid"], child_verifier)
+        self.assertEqual(ver_hit["generation"], 1)
+
+        # Direct read via hit["cid"] works out-of-the-box on child transcript
+        p_read_child = self.run_plugin_cli(
+            "search_lineage.py",
+            ["read", "--cid", ver_hit["cid"], "--start", "0", "--end", "2"],
+        )
+        self.assertEqual(p_read_child.returncode, 0, p_read_child.stderr)
+        read_child_steps = self.parse_json(p_read_child)["steps"]
+        self.assertEqual(len(read_child_steps), 1)
+        self.assertIn("VERIFIER_KILLED_FINDING_42", read_child_steps[0]["content"])
+
+        # Subagent discovered via invoke_subagent + GENERIC conversationId is searchable
+        p_sub = self.run_plugin_cli(
+            "search_lineage.py",
+            ["search", "--cid", g2, "--query", "SUBAGENT_AUDIT_77", "--include-children"],
+        )
+        self.assertEqual(p_sub.returncode, 0, p_sub.stderr)
+        res_sub = self.parse_json(p_sub)
+        self.assertEqual(res_sub["total_hits"], 1)
+        self.assertIs(res_sub["hits"][0].get("is_child"), True)
+        self.assertEqual(res_sub["hits"][0]["cid"], child_subagent)
+        self.assertEqual(res_sub["hits"][0]["parent_cid"], g1)
+
+        # Poisoned chunks/*.jsonl inside child sessions and unrelated read_file CIDs must NEVER be read
+        for chunk_poison in ("CHILD_CHUNK_POISON_TOKEN", "GHOST_CHUNKS_ONLY_POISON", "UNRELATED_READFILE_HIJACK_POISON"):
+            with self.subTest(chunk_poison=chunk_poison):
+                p_cp = self.run_plugin_cli(
+                    "search_lineage.py",
+                    ["search", "--cid", g2, "--query", chunk_poison, "--include-children"],
+                )
+                self.assertEqual(p_cp.returncode, 0, p_cp.stderr)
+                self.assertEqual(self.parse_json(p_cp)["total_hits"], 0)
+
+        # 3. --worker verifier auto-enables child search and returns ONLY verifier hits (0 HANDOFF_DOC leaks)
+        p_worker = self.run_plugin_cli(
+            "search_lineage.py",
+            ["search", "--cid", g2, "--query", "CROSS_NODE_SHARED_TOKEN", "--worker", "verifier"],
+        )
+        self.assertEqual(p_worker.returncode, 0, p_worker.stderr)
+        res_worker = self.parse_json(p_worker)
+        self.assertEqual(res_worker["docs_scanned"], [])
+        self.assertEqual(res_worker["total_hits"], 1)
+        self.assertTrue(all(h["type"] != "HANDOFF_DOC" for h in res_worker["hits"]))
+        self.assertEqual(res_worker["hits"][0]["cid"], child_verifier)
+        self.assertEqual(res_worker["hits"][0]["worker_name"], "verifier")
+        self.assertIs(res_worker["hits"][0].get("is_child"), True)
+
+        # 4. Empty --worker "" -> rc=2 JSON stderr
+        self._assert_rc2_json_error(
+            ["search", "--cid", g2, "--query", "CROSS_NODE_SHARED_TOKEN", "--worker", ""],
+            expected_error="invalid_worker_filter",
+        )
+
+    def test_v23_05_multiword_and_match_and_exact_mode(self) -> None:
+        g1 = "cid-v23-multiword"
+        lineage_db.upsert_session_lineage(
+            g1,
+            project_id="proj-phase3",
+            model_requested="gemini-4-carbon-high",
+            orchestrator_enabled=False,
+            generation=1,
+            db_path=self.db_path,
+        )
+        doc_g1 = self.handoffs_dir / g1 / "gen1.md"
+        self.write_handoff_doc(
+            doc_g1,
+            content=(
+                "# Handoff Multiword Doc\n\n"
+                "## 1. Issues Encountered\n"
+                "- Resolved SQLITE_WAL_DEADLOCK during high concurrency rollover.\n\n"
+                "## 2. Approaches Considered\n"
+                "- Rejected EXTERNAL_REDIS_BROKER due to zero-dependency constraint.\n"
+            ),
+        )
+        self.write_transcript(
+            g1,
+            [],
+            full_entries=[
+                {"step_index": 0, "type": "USER_INPUT", "created_at": _iso_utc(-200), "content": "Only SPLIT_ALPHA_TOKEN here"},
+                {"step_index": 1, "type": "PLANNER_RESPONSE", "created_at": _iso_utc(-190), "content": "Only SPLIT_BETA_TOKEN there"},
+                {
+                    "step_index": 2,
+                    "type": "PLANNER_RESPONSE",
+                    "created_at": _iso_utc(-180),
+                    "content": "Verified lease renewal contention under load",
+                    "tool_calls": [{"name": "edit_file", "args": {"Path": "scripts/lineage_db.py"}}],
+                },
+                {
+                    "step_index": 3,
+                    "type": "GENERIC",
+                    "created_at": _iso_utc(-170),
+                    "content": "Applied CAS_ATOMIC_PATCH cleanly",
+                },
+                {
+                    "step_index": 4,
+                    "type": "PLANNER_RESPONSE",
+                    "created_at": _iso_utc(-160),
+                    "content": "Applying oversized file edit",
+                    "tool_calls": [{"name": "edit_file", "args": {"Path": "scripts/long_module.py"}}],
+                },
+                {
+                    "step_index": 5,
+                    "type": "GENERIC",
+                    "created_at": _iso_utc(-150),
+                    "content": "LONG_PREFIX_START " + ("x" * 680) + " TAIL_ANCHOR_TERM_789",
+                },
+            ],
+        )
+
+        # 1. Reversed / non-adjacent words within a single step content
+        p_rev_words = self.run_plugin_cli(
+            "search_lineage.py",
+            ["search", "--cid", g1, "--query", "contention lease"],
+        )
+        self.assertEqual(p_rev_words.returncode, 0, p_rev_words.stderr)
+        res_rev_words = self.parse_json(p_rev_words)
+        self.assertEqual(res_rev_words["total_hits"], 1)
+        self.assertEqual(res_rev_words["hits"][0]["step_index"], 2)
+
+        # 2. One term in tool_calls + one term in content
+        p_tc_and = self.run_plugin_cli(
+            "search_lineage.py",
+            ["search", "--cid", g1, "--query", "lineage_db.py contention"],
+        )
+        self.assertEqual(p_tc_and.returncode, 0, p_tc_and.stderr)
+        res_tc_and = self.parse_json(p_tc_and)
+        self.assertEqual(res_tc_and["total_hits"], 1)
+        self.assertEqual(res_tc_and["hits"][0]["step_index"], 2)
+
+        # 3. One term in aligned GENERIC tool_name ("edit_file") + one term in content ("CAS_ATOMIC_PATCH"),
+        #    plus >600-char content tail term ("TAIL_ANCHOR_TERM_789") verifying snippet centers on term 2
+        p_tn_and = self.run_plugin_cli(
+            "search_lineage.py",
+            ["search", "--cid", g1, "--query", "edit_file CAS_ATOMIC_PATCH"],
+        )
+        self.assertEqual(p_tn_and.returncode, 0, p_tn_and.stderr)
+        res_tn_and = self.parse_json(p_tn_and)
+        self.assertEqual(res_tn_and["total_hits"], 1)
+        self.assertEqual(res_tn_and["hits"][0]["step_index"], 3)
+        self.assertEqual(res_tn_and["hits"][0]["tool_name"], "edit_file")
+        self.assertIn("CAS_ATOMIC_PATCH", res_tn_and["hits"][0]["snippet"])
+
+        p_tn_long = self.run_plugin_cli(
+            "search_lineage.py",
+            ["search", "--cid", g1, "--query", "edit_file TAIL_ANCHOR_TERM_789", "--context-chars", "120"],
+        )
+        self.assertEqual(p_tn_long.returncode, 0, p_tn_long.stderr)
+        res_tn_long = self.parse_json(p_tn_long)
+        self.assertEqual(res_tn_long["total_hits"], 1)
+        self.assertEqual(res_tn_long["hits"][0]["step_index"], 5)
+        self.assertEqual(res_tn_long["hits"][0]["tool_name"], "edit_file")
+        self.assertIn("TAIL_ANCHOR_TERM_789", res_tn_long["hits"][0]["snippet"])
+
+        # 4. Multi-word within a single HANDOFF_DOC section (reversed order & heading + body)
+        p_doc_and = self.run_plugin_cli(
+            "search_lineage.py",
+            ["search", "--cid", g1, "--handoffs-dir", str(self.handoffs_dir), "--query", "rollover SQLITE_WAL_DEADLOCK"],
+        )
+        self.assertEqual(p_doc_and.returncode, 0, p_doc_and.stderr)
+        res_doc_and = self.parse_json(p_doc_and)
+        self.assertEqual(res_doc_and["total_hits"], 1)
+        self.assertEqual(res_doc_and["hits"][0]["type"], "HANDOFF_DOC")
+
+        # 5. Words split across different steps or different HANDOFF_DOC sections do NOT match
+        p_split_steps = self.run_plugin_cli(
+            "search_lineage.py",
+            ["search", "--cid", g1, "--query", "SPLIT_ALPHA_TOKEN SPLIT_BETA_TOKEN"],
+        )
+        self.assertEqual(self.parse_json(p_split_steps)["total_hits"], 0)
+
+        p_split_sections = self.run_plugin_cli(
+            "search_lineage.py",
+            [
+                "search",
+                "--cid",
+                g1,
+                "--handoffs-dir",
+                str(self.handoffs_dir),
+                "--query",
+                "SQLITE_WAL_DEADLOCK EXTERNAL_REDIS_BROKER",
+            ],
+        )
+        self.assertEqual(self.parse_json(p_split_sections)["total_hits"], 0)
+
+        # 6. --exact enforces contiguous substring match
+        p_exact_hit = self.run_plugin_cli(
+            "search_lineage.py",
+            ["search", "--cid", g1, "--query", "lease renewal contention", "--exact"],
+        )
+        self.assertEqual(p_exact_hit.returncode, 0, p_exact_hit.stderr)
+        self.assertEqual(self.parse_json(p_exact_hit)["total_hits"], 1)
+
+        p_exact_miss = self.run_plugin_cli(
+            "search_lineage.py",
+            ["search", "--cid", g1, "--query", "contention lease", "--exact"],
+        )
+        self.assertEqual(p_exact_miss.returncode, 0, p_exact_miss.stderr)
+        self.assertEqual(self.parse_json(p_exact_miss)["total_hits"], 0)
+
+        # 7. --exact --regex conflict and whitespace-only --query "   " (without --exact) -> rc=2 JSON stderr
+        self._assert_rc2_json_error(
+            ["search", "--cid", g1, "--query", "lease", "--exact", "--regex"],
+            expected_error="conflicting_query_flags",
+        )
+        self._assert_rc2_json_error(
+            ["search", "--cid", g1, "--query", "   "],
+            expected_error="empty_query",
+        )
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

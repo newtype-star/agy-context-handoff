@@ -6,9 +6,9 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE)
 [![Python 3.10+ Stdlib Only](https://img.shields.io/badge/Python-3.10%2B%20Stdlib%20Only-green.svg)](#quick-install)
 
-> Dual-layer context lifecycle management, cross-generation Task Ledgers, bounded anti-stall supervision, breakpoint idempotency, transactional zero-focus-steal session rollover, and on-demand multi-generation transcript search for **Google Antigravity** — pure Python 3 standard library, zero external dependencies.
+> Dual-layer context lifecycle management, cross-generation Task Ledgers, bounded anti-stall supervision, breakpoint idempotency, transactional zero-focus-steal session rollover, and on-demand multi-generation handoff & transcript search for **Google Antigravity** — pure Python 3 standard library, zero external dependencies.
 
-Keep long-running **Google Antigravity** coding and research sessions reliable across multiple context windows without breaking Prompt Cache, losing unanswered user turns, stalling mid-task, repeating side effects, or stealing mouse/keyboard focus: **an inner 3-event fail-open plugin (`agy-context-handoff` C-Lite V2.2) + an outer zero-token sentinel (`session-handoff-monitor` V2.2) + a shared SQLite WAL lineage, Task Ledger & 3-phase CAS lease store + on-demand cross-generation transcript search**.
+Keep long-running **Google Antigravity** coding and research sessions reliable across multiple context windows without breaking Prompt Cache, losing unanswered user turns, stalling mid-task, repeating side effects, or stealing mouse/keyboard focus: **an inner 3-event fail-open plugin (`agy-context-handoff` C-Lite V2.2) + an outer zero-token sentinel (`session-handoff-monitor` V2.2) + a shared SQLite WAL lineage, Task Ledger & 3-phase CAS lease store + on-demand cross-generation handoff, transcript & child-session search (`search_lineage.py` V2.3)**.
 
 ---
 
@@ -34,8 +34,11 @@ Keep long-running **Google Antigravity** coding and research sessions reliable a
 - **Zero-Focus-Steal Transactional Rollover & 3-Phase CAS Lease Lock**:
   - `agy_new_context.py` uses the local `ConversationService` HTTP API via `run_command` to preserve model identity, rotate pins, archive 6-section handoff docs (`handoff_schema: "2.1"` + ancestors), and spawn continuations while the screen is locked; `PostInvocation` terminates the old loop and renders `[Title](conversation://<new_cid>)` via `metadata.user_markdown` (never `errorMessage`);
   - Shared `lineage.sqlite` (`preparing (60s + PID)` -> `created` -> `committed`) coordinates inner and outer layers via `SLOT_ADOPT` transitive catch-up, lock backoff, 429 retry vs. weekly hard-quota separation, and revisit/branch protection.
-- **On-Demand Cross-Generation Transcript Search (`search_lineage.py`)**:
-  - Zero daemon processes: streams merged `transcript_full.jsonl` files across all ancestor generations (supports regex, short CJK queries, and exact `[start, end]` step-range reads with character budget caps; never touches non-line-aligned `chunks/*.jsonl`).
+- **On-Demand Cross-Generation Handoff & Transcript Search (`search_lineage.py` V2.3)**:
+  - Zero daemon processes: searches both ancestor `gen*.md` handoff sections and merged `transcript_full.jsonl` streams (`--scope all|docs|transcripts`, deduplicated by resolved path; never touches non-line-aligned `chunks/*.jsonl`), ranked **`recent-first` by default** (newest generation and step first) with `--oldest-first`, `--gen <spec>` filtering (e.g. `3`, `18-23`, `1,3`), and `--offset <N>` pagination;
+  - Defaults to multi-word single-step / single-section **`AND` matching** for space-separated queries, plus `--exact` for contiguous literal substring matching (mutually exclusive with `--regex`) and short `< 3`-char CJK support;
+  - Automatically prunes **UI `Revert` abandoned branches and dangling higher-step tails** in both `search` and `read` (preserving mid-batch out-of-order `SYSTEM_MESSAGE` entries and `tool_name` alignment, with `--include-reverted` to inspect reverted history);
+  - Searches ancestor **Swarm worker** transcripts (`.system_generated/swarm/members.json`, including completed `killed: true` workers) and **`invoke_subagent` child transcripts** on demand via `--include-children` and `--worker <filter>`, returning `cid` values directly usable with `search_lineage.py read --cid <child_cid>`.
 - **English-by-Default with Optional Simplified Chinese (`zh-CN`)**:
   - Defaults to English (`"en"`) out of the box; switch runtime prompts, hooks, anchors, and templates to Simplified Chinese via `thresholds.json`, `AGY_CTX_LANG`, or `--lang`.
 - **Pure Python 3 Standard Library**: Zero `pip install` packages and zero external binaries.
@@ -58,7 +61,7 @@ flowchart TB
     subgraph Shared["Shared State Bus (Stdlib SQLite WAL)"]
         DB["lineage.sqlite: lineage + handoff_locks CAS + task_ledgers"]
         DOC["handoffs/root/: genN.md + task_ledger.json + <=4000-char RUNTIME_ANCHOR"]
-        SRCH["search_lineage.py: On-Demand Streaming Search Across Ancestor transcript_full.jsonl"]
+        SRCH["search_lineage.py V2.3: Recent-First Search Across genN.md, transcript_full.jsonl & Child Sessions"]
         DOC --> SRCH
     end
 
@@ -188,18 +191,39 @@ python -X utf8 ~/.gemini/config/skills/session-handoff-monitor/scripts/handoff_h
   --state "<monitor-state.json>" --slot "<slot_name>" --format markdown
 ```
 
-### Cross-Generation Transcript Search & Exact Step Read
+### Cross-Generation Handoff & Transcript Search (`search_lineage.py` V2.3)
 
 ```bash
-# Stream-search across all ancestor generations linked from a handoff doc
+# Default recent-first search across ancestor gen*.md docs + transcript_full.jsonl (multi-word AND per step/section)
 python -X utf8 ~/.gemini/config/plugins/agy-context-handoff/scripts/search_lineage.py search \
   --doc "~/.gemini/antigravity/handoffs/<root_lineage_id>/gen1.md" \
-  --query "KeyError" --max-hits 20
+  --query "KeyError lineage_db" --max-hits 20
 
-# Read an exact inclusive [start, end] step range (strips internal thinking by default)
+# Filter specific generations, paginate results, or search handoff docs only with exact contiguous matching
+python -X utf8 ~/.gemini/config/plugins/agy-context-handoff/scripts/search_lineage.py search \
+  --doc "~/.gemini/antigravity/handoffs/<root_lineage_id>/gen1.md" \
+  --query "3-phase CAS lease lock" --exact --scope docs --gen 1-3 --max-hits 10 --offset 0
+
+# Search ancestor Swarm workers (including completed killed workers) and invoke_subagent children on demand
+python -X utf8 ~/.gemini/config/plugins/agy-context-handoff/scripts/search_lineage.py search \
+  --cid "<target_cid>" --query "assertion failed" --include-children --worker "verifier"
+
+# Read an exact inclusive [start, end] step range from a main or child CID (Revert-pruned & thinking-stripped by default)
 python -X utf8 ~/.gemini/config/plugins/agy-context-handoff/scripts/search_lineage.py read \
-  --cid "<target_cid>" --start 12 --end 18 --max-chars 12000
+  --cid "<child_cid>" --start 12 --end 18 --max-chars 12000
 ```
+
+| Subcommand | Flag | Default | Purpose |
+| :--- | :--- | :---: | :--- |
+| `search` | `--oldest-first` | `recent-first` | Sort oldest generation and step first instead of newest first |
+| `search` | `--gen <spec>` | *(all)* | Filter ancestor generations (single `3`, range `18-23`, or list `1,3,5-7`) |
+| `search` | `--offset <N>` | `0` | Skip the first `N` sorted hits for pagination (with `--max-hits`) |
+| `search` | `--scope <mode>` | `all` | Search `all` (`gen*.md` + transcripts), `docs` only, or `transcripts` only |
+| `search` | `--handoffs-dir <dir>` | `ANTIGRAVITY_HANDOFFS_DIR` | Override canonical handoff markdown archive root |
+| `search` | `--exact` | `false` | Match literal contiguous substring (mutually exclusive with `--regex`; default splits multi-word queries into single-step / single-section `AND` terms) |
+| `search` | `--include-children` | `false` | Also scan ancestor Swarm worker and `invoke_subagent` child transcripts |
+| `search` | `--worker <filter>` | *(none)* | Auto-enable child search and return hits only from matching worker name or `<child_cid>` |
+| `search` / `read` | `--include-reverted` | `false` | Retain UI `Revert` abandoned branches and dangling higher-step tails instead of pruning them |
 
 ### Manual Transactional Rollover
 
@@ -227,7 +251,7 @@ python -X utf8 ~/.gemini/config/plugins/agy-context-handoff/scripts/agy_new_cont
 │   │   ├── lineage_db.py              # SQLite WAL lineage, task_ledgers & 3-phase CAS lease lock
 │   │   ├── agy_new_context.py         # Transactional inner rollover CLI
 │   │   ├── task_ledger.py             # Cross-generation Task Ledger & read-only Step-0 verify CLI
-│   │   └── search_lineage.py          # Cross-generation transcript search & step-range reader
+│   │   └── search_lineage.py          # V2.3 cross-generation doc/transcript/child search & Revert-clean reader
 │   └── skills/context-handoff/SKILL.md
 ├── session-handoff-monitor/           # Outer V2.2 zero-token monitor skill (copy to ~/.gemini/config/skills/)
 │   ├── SKILL.md

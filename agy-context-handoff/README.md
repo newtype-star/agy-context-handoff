@@ -26,11 +26,15 @@
   - Injects at most twice per generation (T1 soft recommendation, T2 mandatory wrap-up) to preserve prompt cache;
   - Strictly separates active Swarm and Orchestrator read-only Plan-turn (`in_plan_mode`) convergence alerts from formal rollover commands;
   - Enforces autonomous rollover execution (never calls `ask_question` to ask whether to roll over) and strictly forbids invoking `voice-call.ps1` for local-API inner rollovers in both daytime and overnight modes.
-- **Breakpoint Idempotency, Transactional Rollover & Cross-Generation Search (Pillar 4)**:
+- **Breakpoint Idempotency & Transactional Rollover (Pillar 4)**:
   - `scripts/agy_new_context.py` captures a strictly read-only UTF-8/CJK-safe git fingerprint (`GIT_OPTIONAL_LOCKS=0`, `-c core.quotePath=false`, `cwd_basename` only, `<= 10` dirty paths + `dirty_count`, zero secrets/full user paths; `--cwd` optional), injects shell-portable `[Step-0 Pre-Mutation Verification]` (`task_ledger.py verify --root-lineage-id "<root_lineage_id>"`), and renders a priority-budgeted `<= 4,000`-char `RUNTIME_ANCHOR` (skipping Gen-2+ `step 0` machine prompts during re-extraction);
   - Validates the 6-section handoff doc (English or Chinese headings; passes `>= 4/6` with `warnings`, rejects `< 4/6`), injects unified YAML (`handoff_schema: "2.1"` + `task_ledger_path` / `execution_mode` + `ancestors`), acquires the 3-phase CAS lock, calls `CreateConversation`, swaps pins, and writes `handed_off.lock`;
-  - `PostInvocation` terminates the old loop cleanly and renders `[<title>](conversation://<new_cid>)` via `metadata.user_markdown` (never `errorMessage`); explicit human revisits mark `revisited`, unlock read-only Q&A, and require `--allow-branch` to fork;
-  - Continuation sessions can search ancestor `transcript_full.jsonl` files and read exact step ranges via `scripts/search_lineage.py` without touching non-line-aligned `chunks/`.
+  - `PostInvocation` terminates the old loop cleanly and renders `[<title>](conversation://<new_cid>)` via `metadata.user_markdown` (never `errorMessage`); explicit human revisits mark `revisited`, unlock read-only Q&A, and require `--allow-branch` to fork.
+- **Long-Horizon Cross-Generation Lineage Search (`scripts/search_lineage.py` · V2.3)**:
+  - Searches both ancestor `gen*.md` handoff sections and `transcript_full.jsonl` streams (`--scope all|docs|transcripts`, deduplicated via `path.resolve()`; optional `--handoffs-dir`; never touches non-line-aligned `chunks/`), ranked **`recent-first` by default** (newest generation and step first) with `--oldest-first`, `--gen <spec>` filtering (e.g. `3`, `18-23`, `1,3`), and `--offset <N>` pagination;
+  - Uses multi-word single-step / single-section **`AND` matching** by default for space-separated queries, plus `--exact` for contiguous literal substring matching (mutually exclusive with `--regex`);
+  - Prunes **UI `Revert` abandoned branches and dangling higher-step tails** automatically in both `search` and `read` (preserving mid-batch out-of-order `SYSTEM_MESSAGE` entries and `tool_name` alignment), with `--include-reverted` to inspect reverted history;
+  - Optionally scans ancestor **Swarm worker** transcripts (`.system_generated/swarm/members.json`, including completed `killed: true` workers) and **`invoke_subagent` child transcripts** via `--include-children` and `--worker <filter>`, returning `<child_cid>` values directly usable with `search_lineage.py read --cid <child_cid>`.
 
 ## Plugin Directory Layout
 
@@ -51,7 +55,7 @@ agy-context-handoff/
 │   ├── lineage_db.py                  # SQLite WAL lineage, task_ledgers & 3-phase CAS lease lock
 │   ├── agy_new_context.py             # Transactional inner rollover CLI
 │   ├── task_ledger.py                 # Cross-generation Task Ledger & read-only Step-0 verify CLI
-│   └── search_lineage.py              # Cross-generation transcript search & step-range reader CLI
+│   └── search_lineage.py              # V2.3 cross-generation doc/transcript/child search & Revert-clean reader CLI
 └── skills/
     └── context-handoff/
         └── SKILL.md                   # On-demand inner rollover, Task Ledger & lineage search skill
@@ -79,6 +83,34 @@ Antigravity discovers the plugin automatically without restarting.
 3. **Model Compliance Observation**: Base Gemini / Claude / Orchestrator models are not specifically post-trained on this handoff protocol; observe breakpoint judgment and Task Ledger discipline on real 350k+ sessions during initial rollout.
 4. **Plaintext Gen-0 Anchor & Ledger Storage**: Inner rollover persists the session chain's Gen-0 initial prompt (`root_anchor_text`), project ID, handoff path, and (when initialized) Task Ledger state in `~/.gemini/config/plugin-data/agy-context-handoff/lineage.sqlite` plus `task_ledger.json`.
 5. **Shared Core Multi-Copy Sync**: `config/models.json`, `scripts/_common.py`, and `scripts/lineage_db.py` are mirrored in `session-handoff-monitor/`. Always synchronize both copies and verify identical SHA-256 hashes after any change.
+
+## Cross-Generation Lineage Search (`search_lineage.py` V2.3)
+
+```bash
+# Default recent-first search across ancestor gen*.md docs + transcript_full.jsonl (multi-word single-step/section AND)
+python -X utf8 ~/.gemini/config/plugins/agy-context-handoff/scripts/search_lineage.py search \
+  --doc "~/.gemini/antigravity/handoffs/<root_lineage_id>/gen1.md" \
+  --query "KeyError lineage_db" --gen 1-3 --max-hits 20 --offset 0
+
+# Search ancestor Swarm workers / invoke_subagent child sessions and read the matched child transcript directly
+python -X utf8 ~/.gemini/config/plugins/agy-context-handoff/scripts/search_lineage.py search \
+  --cid "<target_cid>" --query "assertion failed" --include-children --worker "verifier"
+
+python -X utf8 ~/.gemini/config/plugins/agy-context-handoff/scripts/search_lineage.py read \
+  --cid "<child_cid>" --start 12 --end 18 --max-chars 12000
+```
+
+| Subcommand | Flag | Default | Description |
+| :--- | :--- | :---: | :--- |
+| `search` | `--oldest-first` | `recent-first` | Rank oldest generation and step first (`ancestors_scanned` stays ascending by generation) |
+| `search` | `--gen <spec>` | *(all)* | Filter target ancestor generations (`3`, `18-23`, or `1,3,5-7`) |
+| `search` | `--offset <N>` | `0` | Pagination offset over sorted hits (use with `--max-hits <N>`) |
+| `search` | `--scope <mode>` | `all` | `all` (`gen*.md` + transcripts), `docs` (`HANDOFF_DOC` sections only), or `transcripts` only |
+| `search` | `--handoffs-dir <dir>` | `ANTIGRAVITY_HANDOFFS_DIR` | Override handoff archive directory for `gen*.md` discovery |
+| `search` | `--exact` | `false` | Literal contiguous substring match (mutually exclusive with `--regex`; default does multi-word `AND` within one step or section) |
+| `search` | `--include-children` | `false` | Scan ancestor Swarm worker (`members.json`, including `killed: true`) and `invoke_subagent` transcripts |
+| `search` | `--worker <filter>` | *(none)* | Auto-enable `--include-children` and emit hits only from matching worker name or `<child_cid>` |
+| `search` / `read` | `--include-reverted` | `false` | Include UI `Revert` abandoned branches and dangling higher-step tails pruned by default |
 
 ## Threshold & Language Configuration (`thresholds.json` & Env Overrides)
 

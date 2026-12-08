@@ -6,7 +6,8 @@ description: >-
   transactional context rollover via agy_new_context.py at 350k/420k semantic
   breakpoints (default 512k window, customizable via thresholds.json; or on
   explicit user request), preserve unanswered user turns, and search/read
-  multi-generation ancestor transcripts on demand via search_lineage.py. Use when
+  multi-generation ancestor handoff docs, transcripts, and Swarm/subagent child
+  sessions on demand via search_lineage.py. Use when
   approaching context limits, running autonomous multi-generation tasks,
   executing proactive handoffs, or recovering exact historical details from
   previous generations in the same session lineage.
@@ -14,7 +15,7 @@ description: >-
 
 # Context Handoff (C-Lite Inner Layer · V2.2)
 
-This skill works alongside the `agy-context-handoff` plugin's **3-event fail-open lifecycle hooks** (`PreInvocation`, `PostInvocation`, `Stop` — zero `PreToolUse`, zero `PostToolUse`, zero `SessionStart`) to preserve unanswered user turns, track machine-readable cross-generation Task Ledgers & DoD, prevent premature autonomous stalls, verify workspace breakpoints before side effects, perform zero-focus-steal transactional rollovers, and search ancestor transcripts on demand.
+This skill works alongside the `agy-context-handoff` plugin's **3-event fail-open lifecycle hooks** (`PreInvocation`, `PostInvocation`, `Stop` — zero `PreToolUse`, zero `PostToolUse`, zero `SessionStart`) to preserve unanswered user turns, track machine-readable cross-generation Task Ledgers & DoD, prevent premature autonomous stalls, verify workspace breakpoints before side effects, perform zero-focus-steal transactional rollovers, and search ancestor handoff documents, main transcripts, and child transcripts on demand.
 
 ## 1. Script Locations & Dual-Layer Coordination
 
@@ -22,7 +23,7 @@ All three core CLIs live under this plugin's `scripts/` directory (`../../script
 
 - Transactional rollover CLI: `scripts/agy_new_context.py`
 - Cross-generation Task Ledger & Step-0 verification CLI: `scripts/task_ledger.py`
-- Cross-generation transcript search & step-range reader: `scripts/search_lineage.py`
+- Cross-generation handoff, transcript & child-session search / reader (V2.3): `scripts/search_lineage.py`
 
 > **Platform Constraint (Phase 0 Verification 3)**: Antigravity hook subprocesses inherit only `ANTIGRAVITY_CONVERSATION_ID`, never `ANTIGRAVITY_LS_ADDRESS`, `ANTIGRAVITY_CSRF_TOKEN`, or `ANTIGRAVITY_PROJECT_ID`. Rollovers must therefore be executed by the agent via `run_command` calling `agy_new_context.py`, not directly from inside a hook.
 
@@ -147,33 +148,67 @@ Common optional flags:
 
 Upon commit, `agy_new_context.py` writes `handed_off.lock`, and `PostInvocation` immediately renders the clickable jump card `[<title>](conversation://<new_cid>)` and `terminate`s the old loop — no extra farewell reply is needed.
 
-## 8. On-Demand Cross-Generation Transcript Search (`search_lineage.py`)
+## 8. On-Demand Cross-Generation Lineage Search (`search_lineage.py` · V2.3)
 
-When you need exact stack traces, command outputs, omitted code, or verbatim wording from earlier generations, query ancestor transcripts via `search_cli_path` in the handoff YAML frontmatter (`scripts/search_lineage.py`) — **never guess historical details**.
+When you need exact stack traces, command outputs, omitted code, archived handoff notes, Swarm/subagent outputs, or verbatim wording from earlier generations, query the lineage via `search_cli_path` in the handoff YAML frontmatter (`scripts/search_lineage.py`) — **never guess historical details**.
 
 ### 8.1 Multi-Generation Search (`search`)
 
-Streams every ancestor's `transcript_full.jsonl` (supports regex and short `< 3`-char CJK queries, recovers `tool_name` for `GENERIC` steps, and never touches non-line-aligned `chunks/`):
+Searches both ancestor `gen*.md` handoff documents and merged `transcript_full.jsonl` streams (falling back to `transcript.jsonl`; **never** touches non-line-aligned `chunks/*.jsonl`), ranked **`recent-first` by default**:
 
 ```powershell
-# Option A: pass the handoff markdown path (recommended)
-python -X utf8 "<SEARCH_CLI_PATH>" search --doc "<HANDOFF_MD_PATH>" --query "<keyword>" --max-hits 20
+# 1. Default recent-first search across ancestor gen*.md + transcripts (multi-word single-step/section AND)
+python -X utf8 "<SEARCH_CLI_PATH>" search --doc "<HANDOFF_MD_PATH>" --query "KeyError lineage_db" --max-hits 20
 
-# Option B: pass current or ancestor conversation ID to look up lineage.sqlite
-python -X utf8 "<SEARCH_CLI_PATH>" search --cid "$env:ANTIGRAVITY_CONVERSATION_ID" --query "<keyword>" --max-hits 20
+# 2. Filter specific generations, paginate results, or search handoff docs only with exact contiguous matching
+python -X utf8 "<SEARCH_CLI_PATH>" search --doc "<HANDOFF_MD_PATH>" --query "3-phase CAS lease lock" `
+  --exact --scope docs --gen 1-3 --max-hits 10 --offset 0
+
+# 3. Search ancestor Swarm workers (including completed killed workers) and invoke_subagent children
+python -X utf8 "<SEARCH_CLI_PATH>" search --cid "$env:ANTIGRAVITY_CONVERSATION_ID" `
+  --query "assertion failed" --include-children --worker "verifier"
 ```
 
-Optional filters: `--regex`, `--case-sensitive`, `--types USER_INPUT,PLANNER_RESPONSE,GENERIC`, `--max-hits <N>`.
+| Flag | Default | Behavior |
+| :--- | :---: | :--- |
+| `--doc <path>` / `--cid <id>` | *(at least one required)* | Seed ancestor chain from handoff YAML frontmatter and/or `lineage.sqlite` |
+| `--query <text>` | *(required)* | Multi-word single-step/section `AND` query by default (supports `< 3`-char CJK) |
+| `--exact` | `false` | Literal contiguous substring match (mutually exclusive with `--regex`; combining both returns `rc=2`) |
+| `--regex` | `false` | Treat `--query` as a regular expression (mutually exclusive with `--exact`) |
+| `--case-sensitive` | `false` | Enable case-sensitive matching (case-insensitive by default) |
+| `--oldest-first` | `false` (`recent-first`) | Rank oldest generation and step first instead of newest first |
+| `--gen <spec>` | *(all)* | Filter target generations: single (`3`), range (`18-23`), or list (`1,3,5-7`); invalid spec exits `rc=2` |
+| `--offset <N>` | `0` | Skip the first `N` sorted hits for pagination (`total_hits` reflects pre-slice count; `< 0` exits `rc=2`) |
+| `--max-hits <N>` | `20` | Maximum hits returned per page (`truncated` is `true` when `offset + len(hits) < total_hits`) |
+| `--scope <mode>` | `all` | `all` (`gen*.md` + transcripts), `docs` (`HANDOFF_DOC` sections only), or `transcripts` only |
+| `--handoffs-dir <dir>` | `ANTIGRAVITY_HANDOFFS_DIR` | Override canonical handoff archive root (`~/.gemini/antigravity/handoffs` fallback) |
+| `--types <csv>` | `USER_INPUT,PLANNER_RESPONSE,GENERIC` (+ `HANDOFF_DOC` when `--types` omitted & `scope != transcripts`) | Filter transcript step types; if explicitly set, `gen*.md` docs are searched only when `HANDOFF_DOC` is listed or `--scope docs` is used |
+| `--include-children` | `false` | Also scan ancestor Swarm worker (`.system_generated/swarm/members.json`) and `invoke_subagent` child transcripts |
+| `--worker <filter>` | *(none)* | Auto-enable `--include-children` and emit hits **only** from matching worker name (substring) or `<child_cid>` |
+| `--include-reverted` | `false` | Retain UI `Revert` abandoned branches and dangling higher-step tails pruned by default |
+| `--context-chars <N>` | `240` | Snippet window size in characters |
+| `--db <path>` / `--brain-root <dir>` | *(standard paths)* | Optional overrides for `lineage.sqlite` and Antigravity `brain` root |
+
+Key V2.3 `search` semantics:
+- **Deterministic Ordering & Dedup**: Under default `recent-first`, results sort by `generation` descending; within each generation, `HANDOFF_DOC` section hits appear first (written at generation end), followed by main transcript hits in reverse stream order (newest step first), then child transcript hits in reverse stream order (`--oldest-first` sorts `generation` ascending with main -> child -> `HANDOFF_DOC` in forward order). Top-level `ancestors_scanned` always remains sorted ascending (`Gen 1 .. Gen N`). Candidate `gen*.md` paths are deduplicated via `path.resolve()` and recorded in `docs_scanned`.
+- **Single-Step / Single-Section Multi-Word `AND`**: Space-separated queries (without `--exact` or `--regex`) match a transcript step iff **all** terms appear across that single step's combined fields (`content`, `error`, `PLANNER_RESPONSE.tool_calls` JSON, and `tool_name`), or match a `HANDOFF_DOC` section iff **all** terms appear within `section` heading + body. Terms split across different steps do not match.
+- **UI `Revert` Abandoned-Branch Pruning**: By default, whenever a `USER_INPUT` entry appears with a non-negative `step_index <=` the highest active step seen so far, `search_lineage.py` prunes all prior active entries with `step_index >=` that reverted index (removing overwritten steps and dangling higher-step tails) while keeping mid-batch out-of-order `SYSTEM_MESSAGE` entries and 1:1 `tool_name` alignment intact.
+- **Swarm & Subagent Child Hits**: Child discovery skips `role == "coordinator"` in `members.json` but **includes** completed `killed: true` workers. Child hits include `"is_child": true`, `"parent_cid"`, `"worker_name"`, and `"cid": "<child_cid>"` (also summarized in `children_scanned`), so `hit["cid"]` can be passed straight to `read --cid`.
 
 ### 8.2 Exact Step-Range Read (`read`)
 
-Read an inclusive `[start, end]` `step_index` range for any `cid` returned by `search`:
+Read an inclusive `[start, end]` `step_index` range for any main-chain `<TARGET_CID>` or child `<CHILD_CID>` returned by `search`:
 
 ```powershell
-python -X utf8 "<SEARCH_CLI_PATH>" read --cid "<TARGET_CID>" --start 12 --end 18 --max-chars 12000
+# Read clean active steps (UI Revert branches & dangling tails pruned automatically; internal thinking stripped)
+python -X utf8 "<SEARCH_CLI_PATH>" read --cid "<CHILD_CID>" --start 12 --end 18 --max-chars 12000
+
+# Inspect historical steps from an abandoned UI Revert branch when needed
+python -X utf8 "<SEARCH_CLI_PATH>" read --cid "<TARGET_CID>" --start 0 --end 10 --include-reverted
 ```
 
-- Strips internal `thinking` fields by default (pass `--include-thinking` only when needed).
+- Applies the same UI `Revert` abandoned-branch and dangling-tail pruning by default (preserving mid-batch out-of-order `SYSTEM_MESSAGE` steps and `tool_name` alignment); pass `--include-reverted` to retain all raw stream entries in `[start, end]`.
+- Strips internal `thinking` / `thoughts` / `reasoning` fields by default (pass `--include-thinking` only when needed).
 - `--max-chars` accounts for `content`, `error`, and `tool_calls` JSON size; if `"truncated": true`, narrow the `[start, end]` range.
 
 ## 9. Key Boundaries & Maintenance Notes

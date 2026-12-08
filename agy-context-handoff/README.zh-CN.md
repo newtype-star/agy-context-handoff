@@ -26,11 +26,15 @@
   - 正常状态下每代至多提醒两次（T1 软建议、T2 强收尾），避免破坏前缀缓存；
   - 活跃 Swarm 与 Orchestrator 只读规划轮（`in_plan_mode`）阻塞警示与正式换窗命令严格分离；
   - 明确要求自治换窗（严禁调 `ask_question` 询问是否换窗），且内层本地 API 换窗白天/夜间均严禁调用 `voice-call.ps1`。
-- **断点幂等核验、事务型换窗与跨代检索（支柱 4）**：
+- **断点幂等核验与事务型换窗（支柱 4）**：
   - `scripts/agy_new_context.py` 通过只读且兼容 Windows UTF-8/中文文件名的 `_common.collect_breakpoint_fingerprint`（`GIT_OPTIONAL_LOCKS=0`、`-c core.quotePath=false`、仅记录 `cwd_basename`、`<= 10` 条脏路径 + `dirty_count`，零密钥与个人路径；可选 `--cwd`）记录断点指纹，注入跨 Shell 可移植的 `[Step-0 写前幂等核验]`（`task_ledger.py verify --root-lineage-id "<root_lineage_id>"`），并按优先级预算生成 `<= 4,000` 字符的 `RUNTIME_ANCHOR`（再提取时跳过 Gen-2+ `step 0` 机器续篇提示，彻底消除旧指令串代污染）；
   - 校验中英文六项交接文档（`>= 4/6` 节放行并提示 `warnings`，`< 4` 节拒绝）、写入统一 YAML（`handoff_schema: "2.1"` + `task_ledger_path` / `execution_mode` + `ancestors`）、执行 3 阶段 CAS 锁、`CreateConversation`、置顶轮换与 `handed_off.lock` 提交；
-  - 提交后由 `PostInvocation` 终止旧循环并通过 `metadata.user_markdown` 渲染 `[<title>](conversation://<new_cid>)` 跳转卡片（绝不用 `errorMessage`）；人工回访旧会话自动标记 `revisited` 放行只读追问并默认阻止误分叉（需 `--allow-branch`）；
-  - 续篇可通过 `scripts/search_lineage.py` 流式检索祖先 `transcript_full.jsonl` 并按步号精确回读（不依赖损坏的 `chunks/`）。
+  - 提交后由 `PostInvocation` 终止旧循环并通过 `metadata.user_markdown` 渲染 `[<title>](conversation://<new_cid>)` 跳转卡片（绝不用 `errorMessage`）；人工回访旧会话自动标记 `revisited` 放行只读追问并默认阻止误分叉（需 `--allow-branch`）。
+- **长程跨代血缘按需检索（`scripts/search_lineage.py` · V2.3）**：
+  - 支持联合检索祖先 `gen*.md` 交接文档章节与 `transcript_full.jsonl` 日志流（`--scope all|docs|transcripts`，经 `path.resolve()` 全局去重；可选 `--handoffs-dir`；绝不读取非行对齐的 `chunks/`），默认按 **`recent-first`（最新代与最新步优先）** 排序，支持 `--oldest-first`、`--gen <spec>` 代数过滤（如 `3`、`18-23`、`1,3`）与 `--offset <N>` 分页；
+  - 空格分隔多词默认执行**单步 / 单章节 `AND` 匹配**，另支持 `--exact` 连续字面子串匹配（与 `--regex` 互斥）；
+  - `search` 与 `read` 默认自动剪枝 **UI `Revert` 废弃分支与悬空高步号尾部**（保留并行工具批次内乱序 `SYSTEM_MESSAGE` 及 `tool_name` 对齐），传入 `--include-reverted` 可查看被回退的历史步骤；
+  - 支持通过 `--include-children` 与 `--worker <filter>` 按需检索祖先 **Swarm Worker**（`.system_generated/swarm/members.json`，含已收尾的 `killed: true` Worker）与 **`invoke_subagent` 子会话**日志，返回的 `<child_cid>` 可直接传给 `search_lineage.py read --cid <child_cid>` 精读。
 
 ## 插件目录拓扑
 
@@ -51,7 +55,7 @@ agy-context-handoff/
 │   ├── lineage_db.py                  # SQLite WAL 血缘库、task_ledgers 台账表与 3 阶段 CAS 租约锁
 │   ├── agy_new_context.py             # 事务型内层换窗 CLI
 │   ├── task_ledger.py                 # 跨代任务台账与只读 Step-0 核验 CLI
-│   └── search_lineage.py              # 跨代原始日志搜索与按步回读 CLI
+│   └── search_lineage.py              # V2.3 跨代交接文档/日志/子会话检索与 Revert 剪枝回读 CLI
 └── skills/
     └── context-handoff/
         └── SKILL.md                   # 按需加载的内层交接、任务台账与跨代检索指南
@@ -81,6 +85,34 @@ agy-context-handoff/
 3. **未专项训练模型的遵从度需实测观察**：当前 Gemini / Claude / Orchestrator 模型均未针对本交接协议做专项后训练，上线初期建议在真实 350k+ 长会话中观察其断点判断与台账更新稳定性。
 4. **配置目录明文持久化 Gen-0 根锚点与台账**：执行内层换窗或初始化任务台账会在 `~/.gemini/config/plugin-data/agy-context-handoff/lineage.sqlite` 及 `task_ledger.json` 中明文落盘 Gen-0 原始请求文本（`root_anchor_text`）、项目 ID、交接路径与台账状态。
 5. **共享核心多副本防漂移**：`config/models.json`、`scripts/_common.py` 与 `scripts/lineage_db.py` 同时存在于本插件与外层 `session-handoff-monitor` 技能目录中。日后修改任意共享文件时，务必同步更新两端并校验 SHA-256 字节一致，避免锁契约或模型表漂移。
+
+## 跨代血缘检索与精确回读（`search_lineage.py` V2.3）
+
+```bash
+# 默认按 recent-first 联合检索祖先 gen*.md 与 transcript_full.jsonl（空格多词按单步/单章节 AND 匹配）
+python -X utf8 ~/.gemini/config/plugins/agy-context-handoff/scripts/search_lineage.py search \
+  --doc "~/.gemini/antigravity/handoffs/<root_lineage_id>/gen1.md" \
+  --query "关键报错 lineage_db" --gen 1-3 --max-hits 20 --offset 0
+
+# 按需检索祖先 Swarm Worker / invoke_subagent 子会话日志，并直接用返回的 child_cid 精确回读
+python -X utf8 ~/.gemini/config/plugins/agy-context-handoff/scripts/search_lineage.py search \
+  --cid "<target_cid>" --query "断言失败" --include-children --worker "verifier"
+
+python -X utf8 ~/.gemini/config/plugins/agy-context-handoff/scripts/search_lineage.py read \
+  --cid "<child_cid>" --start 12 --end 18 --max-chars 12000
+```
+
+| 子命令 | 参数 | 默认值 | 说明 |
+| :--- | :--- | :---: | :--- |
+| `search` | `--oldest-first` | `recent-first` | 改为最旧代与最早步优先排序（`ancestors_scanned` 始终保持代数升序） |
+| `search` | `--gen <spec>` | *(全部祖先)* | 按代数过滤目标祖先（单代 `3`、区间 `18-23` 或列表 `1,3,5-7`） |
+| `search` | `--offset <N>` | `0` | 在排序后的总命中集上跳过前 `N` 条用于分页（配合 `--max-hits <N>`） |
+| `search` | `--scope <mode>` | `all` | 检索范围：`all`（交接文档 + 日志）、`docs`（仅 `HANDOFF_DOC` 章节）或 `transcripts`（仅日志） |
+| `search` | `--handoffs-dir <dir>` | `ANTIGRAVITY_HANDOFFS_DIR` | 指定交接文档 `gen*.md` 归档根目录 |
+| `search` | `--exact` | `false` | 连续字面子串匹配（与 `--regex` 互斥；默认对空格分隔多词执行单步/单章节 `AND` 匹配） |
+| `search` | `--include-children` | `false` | 一并扫描祖先 Swarm Worker（`members.json`，含 `killed: true`）及 `invoke_subagent` 子会话日志 |
+| `search` | `--worker <filter>` | *(无)* | 自动开启 `--include-children`，且仅返回匹配该 Worker 名称或 `<child_cid>` 的子会话命中项 |
+| `search` / `read` | `--include-reverted` | `false` | 保留默认被自动剪枝的 UI `Revert` 废弃分支与悬空高步号尾部 |
 
 ## 阈值与语言配置（`thresholds.json` 与环境变量覆盖项）
 
